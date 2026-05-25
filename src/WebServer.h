@@ -25,6 +25,8 @@ bool setWifiRepeaterBssid(const String &bssid);
 const char *getWifiRepeaterBssid();
 bool isWifiRepeaterBssidLocked();
 const char *getNodeNameById(uint8_t nodeId);
+bool sendBinaryActuatorCommand(uint8_t nodeId, uint8_t sensorId, bool on);
+bool sendInternalNodeCommand(uint8_t nodeId, uint8_t internalType);
 void registerPresentedSensor(uint8_t nodeId, uint8_t sensorId);
 bool updateSensorStateCache(uint8_t nodeId,
 							uint8_t sensorId,

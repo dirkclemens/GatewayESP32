@@ -178,6 +178,25 @@ MyMessage msgUptime(CHILD_ID_UPTIME, V_TEXT);
 #define V_TYPE_ARC			V_VAR5
 MyMessage arcMessage(SENSOR_ID_ARC, V_TYPE_ARC);
 
+bool sendBinaryActuatorCommand(uint8_t nodeId, uint8_t sensorId, bool on)
+{
+	MyMessage cmd(sensorId, V_STATUS);
+	cmd.setDestination(nodeId);
+	cmd.setSensor(sensorId);
+	cmd.setCommand(C_SET);
+	return send(cmd.set(static_cast<uint8_t>(on ? 1U : 0U)));
+}
+
+bool sendInternalNodeCommand(uint8_t nodeId, uint8_t internalType)
+{
+	MyMessage cmd(255, V_VAR1);
+	cmd.setDestination(nodeId);
+	cmd.setSensor(255);
+	cmd.setCommand(C_INTERNAL);
+	cmd.setType(internalType);
+	return send(cmd.set(""));
+}
+
 
 /** serial or telnet output **/
 #ifdef TELNET

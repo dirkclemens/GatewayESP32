@@ -378,33 +378,212 @@ const char index_html[] PROGMEM = R"=====(
     }
   }
 
+  function isBinarySwitchType(type) {
+    var t = String(type || '').toUpperCase().trim();
+    return t === 'V_STATUS' || t === 'V_LIGHT';
+  }
+
+  function parseBinarySwitchValue(value) {
+    var n = parseInt(String(value || '').trim(), 10);
+    return n === 1 ? 1 : 0;
+  }
+
+  function closeNodeMenus() {
+    document.querySelectorAll('.node-menu.open').forEach(function(el) {
+      el.classList.remove('open');
+      el.classList.remove('open-up');
+      el.classList.remove('open-left');
+      el.style.transform = '';
+      el.style.maxHeight = '';
+      el.style.overflowY = '';
+    });
+  }
+
+  function positionNodeMenu(menuEl) {
+    if (!menuEl) return;
+    menuEl.classList.remove('open-up');
+    menuEl.classList.remove('open-left');
+    menuEl.style.transform = '';
+    menuEl.style.maxHeight = '';
+    menuEl.style.overflowY = '';
+
+    var pad = 8;
+    var vw = window.innerWidth;
+    var vh = window.innerHeight;
+    var maxMenuHeight = Math.max(120, vh - (2 * pad));
+    menuEl.style.maxHeight = String(maxMenuHeight) + 'px';
+    menuEl.style.overflowY = 'auto';
+
+    var r = menuEl.getBoundingClientRect();
+    if (r.bottom > (vh - pad)) {
+      menuEl.classList.add('open-up');
+      r = menuEl.getBoundingClientRect();
+    }
+
+    if (r.right > (vw - pad)) {
+      menuEl.classList.add('open-left');
+      r = menuEl.getBoundingClientRect();
+    }
+
+    // Fallback: falls open-left links rauslaufen wuerde, auf Default zurück.
+    if (menuEl.classList.contains('open-left') && r.left < pad) {
+      menuEl.classList.remove('open-left');
+      r = menuEl.getBoundingClientRect();
+    }
+
+    // Hard clamp in viewport for very small displays.
+    var tx = 0;
+    var ty = 0;
+    if (r.right > (vw - pad)) tx -= (r.right - (vw - pad));
+    if (r.left < pad) tx += (pad - r.left);
+    if (r.bottom > (vh - pad)) ty -= (r.bottom - (vh - pad));
+    if (r.top < pad) ty += (pad - r.top);
+    if (tx !== 0 || ty !== 0) {
+      menuEl.style.transform = 'translate(' + tx + 'px,' + ty + 'px)';
+    }
+  }
+
+  function toggleNodeMenu(ev, nodeId) {
+    if (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+    }
+    var menu = document.getElementById('node-menu-' + String(nodeId));
+    if (!menu) return;
+    var open = menu.classList.contains('open');
+    closeNodeMenus();
+    if (!open) {
+      menu.classList.add('open');
+      positionNodeMenu(menu);
+    }
+  }
+
+  function sendNodeInternalCommand(nodeId, type, label) {
+    closeNodeMenus();
+    fetch('/api/node-command', {
+      method: 'POST',
+      headers: {'Content-Type':'application/x-www-form-urlencoded'},
+      body: 'node=' + encodeURIComponent(nodeId) + '&type=' + encodeURIComponent(type)
+    }).then(function(r){
+      return r.json().then(function(d){
+        return { ok: r.ok, data: d || {} };
+      });
+    }).then(function(res){
+      if (!res.ok || !res.data.ok) {
+        throw new Error((res.data && res.data.error) ? res.data.error : 'send failed');
+      }
+      var target = parseInt(nodeId, 10) === 255 ? 'alle Nodes (255)' : ('Node ' + nodeId);
+      appendLogLine('debug', '[CMD] ' + label + ' -> ' + target + ' (255;3;0;' + type + ';)', 'info');
+      alert('Befehl gesendet: ' + label + ' -> ' + target);
+    }).catch(function(e){
+      alert('Befehl fehlgeschlagen: ' + e.message);
+      console.log('node command failed', e);
+    });
+  }
+
+  function renderNodeCommandMenu(nodeId) {
+    var id = parseInt(nodeId, 10);
+    return '<div class="node-menu-wrap">' +
+      '<button type="button" class="node-menu-btn" title="Node-Befehle" onclick="toggleNodeMenu(event,' + id + ')">&#8942;</button>' +
+      '<div id="node-menu-' + id + '" class="node-menu">' +
+      '<button type="button" class="node-menu-item" onclick="sendNodeInternalCommand(' + id + ',13,\'Reboot\')">Reboot</button>' +
+      '<button type="button" class="node-menu-item" onclick="sendNodeInternalCommand(' + id + ',19,\'Presentation\')">Presentation</button>' +
+      '<button type="button" class="node-menu-item" onclick="sendNodeInternalCommand(' + id + ',20,\'Discover\')">Discover</button>' +
+      '<button type="button" class="node-menu-item" onclick="sendNodeInternalCommand(' + id + ',18,\'Heartbeat\')">Heartbeat</button>' +
+      '<button type="button" class="node-menu-item" onclick="sendNodeInternalCommand(' + id + ',29,\'Signal Report\')">Signal Report</button>' +
+      '</div>' +
+      '</div>';
+  }
+
+  function toggleBinarySensor(nodeId, sensorId, inputEl) {
+    if (!inputEl) return;
+    var nextState = inputEl.checked ? 1 : 0;
+    inputEl.disabled = true;
+    fetch('/api/sensor-toggle', {
+      method: 'POST',
+      headers: {'Content-Type':'application/x-www-form-urlencoded'},
+      body: 'node=' + encodeURIComponent(nodeId) +
+            '&sensor=' + encodeURIComponent(sensorId) +
+            '&state=' + encodeURIComponent(nextState)
+    }).then(function(r){
+      return r.json().then(function(d){
+        return { ok: r.ok, data: d || {} };
+      });
+    }).then(function(res){
+      if (!res.ok || !res.data.ok) {
+        throw new Error((res.data && res.data.error) ? res.data.error : 'toggle failed');
+      }
+      var nid = String(nodeId);
+      var sid = String(sensorId);
+      if (!sensorState[nid]) sensorState[nid] = {};
+      var prev = sensorState[nid][sid] || { type: 'V_STATUS' };
+      sensorState[nid][sid] = {
+        value: String(res.data.state),
+        time: res.data.time || prev.time || '',
+        type: res.data.type || prev.type || 'V_STATUS'
+      };
+      if (currentTab === 'sensors') renderSensorPanel();
+    }).catch(function(e){
+      inputEl.checked = !inputEl.checked;
+      alert('Schalten fehlgeschlagen: ' + e.message);
+      console.log('sensor toggle failed', e);
+    }).then(function(){
+      inputEl.disabled = false;
+    });
+  }
+
   // ── Sensor panel ──────────────────────────────────────────────────
   function renderSensorPanel() {
     var nids = Object.keys(sensorState).sort(function(a,b){ return parseInt(a)-parseInt(b); });
+    if (nids.indexOf('255') < 0) nids.push('255');
+    nids = nids.sort(function(a,b){ return parseInt(a)-parseInt(b); });
     if (!nids.length) {
       document.getElementById('sensorPanel').innerHTML = '<p class="empty-hint">Noch keine SET-Nachrichten empfangen.</p>';
       return;
     }
     var html = '';
     nids.forEach(function(nid) {
-      var name = nodeNames[nid] || ('Node ' + nid);
-      var sids = Object.keys(sensorState[nid]).sort(function(a,b){ return parseInt(a)-parseInt(b); });
+      var name = (parseInt(nid, 10) === 255) ? 'Gateway / Broadcast' : (nodeNames[nid] || ('Node ' + nid));
+      var nodeData = sensorState[nid] || {};
+      var sids = Object.keys(nodeData).sort(function(a,b){ return parseInt(a)-parseInt(b); });
       html += '<div class="node-card"><div class="node-header">' +
               '<span class="node-id-badge">#'+nid+'</span>' +
-              '<span class="node-name">'+esc(name)+'</span></div>' +
+              '<span class="node-name">'+esc(name)+'</span>' +
+              renderNodeCommandMenu(nid) +
+              '</div>' +
               '<div class="sensor-list">';
+      if (!sids.length) {
+        html += '<div class="sensor-row sensor-row-empty"><span class="s-type">keine Sensordaten im Cache</span></div>';
+      }
       sids.forEach(function(sid) {
-        var s = sensorState[nid][sid];
-        html += '<div class="sensor-row">' +
-                '<span class="s-sid">'+sid+'</span>' +
-                '<span class="s-type">'+esc(s.type||'')+'</span>' +
-                '<span class="s-val">'+esc(s.value||'')+'</span>' +
-                '<span class="s-time">'+esc(s.time||'')+'</span></div>';
+        var s = nodeData[sid];
+        if (isBinarySwitchType(s.type)) {
+          var isOn = parseBinarySwitchValue(s.value) === 1;
+          html += '<div class="sensor-row sensor-row-switch">' +
+            '<span class="s-sid">'+sid+'</span>' +
+            '<span class="s-type">'+esc(s.type||'')+'</span>' +
+            '<span class="s-val">'+(isOn ? 'ON' : 'OFF')+'</span>' +
+            '<label class="ui-switch" title="V_STATUS schalten">' +
+            '<input type="checkbox"'+(isOn ? ' checked' : '')+' onchange="toggleBinarySensor('+parseInt(nid, 10)+','+parseInt(sid, 10)+',this)">' +
+            '<span class="ui-switch-slider"></span>' +
+            '</label>' +
+            '<span class="s-time">'+esc(s.time||'')+'</span></div>';
+        } else {
+          html += '<div class="sensor-row">' +
+            '<span class="s-sid">'+sid+'</span>' +
+            '<span class="s-type">'+esc(s.type||'')+'</span>' +
+            '<span class="s-val">'+esc(s.value||'')+'</span>' +
+            '<span class="s-time">'+esc(s.time||'')+'</span></div>';
+        }
       });
       html += '</div></div>';
     });
     document.getElementById('sensorPanel').innerHTML = html;
   }
+
+  document.addEventListener('click', function() {
+    closeNodeMenus();
+  });
 
   function esc(s) {
     return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');

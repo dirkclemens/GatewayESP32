@@ -89,6 +89,25 @@ static bool isBinaryLikeValue(double value)
 	return fabs(value - rounded) < 0.001 && (rounded == 0.0 || rounded == 1.0);
 }
 
+static bool isBinarySwitchType(const char *msgType)
+{
+	return typeEquals(msgType, "V_STATUS") || typeEquals(msgType, "V_LIGHT");
+}
+
+static bool isSupportedInternalCommand(uint8_t type)
+{
+	return type == 13U || // I_REBOOT
+		   type == 18U || // I_HEARTBEAT_REQUEST
+		   type == 19U || // I_PRESENTATION
+		   type == 20U || // I_DISCOVER_REQUEST
+		   type == 29U;   // I_SIGNAL_REPORT_REQUEST
+}
+
+static bool sendBinarySwitchCommand(uint8_t nodeId, uint8_t sensorId, bool on)
+{
+	return sendBinaryActuatorCommand(nodeId, sensorId, on);
+}
+
 static int findPresentedSensorIndex(uint8_t nodeId, uint8_t sensorId)
 {
 	for (uint16_t i = 0; i < SENSOR_STATE_SLOTS; i++) {
@@ -838,6 +857,91 @@ void setup_WebServer()
 
 	server.on("/api/sensor-state", HTTP_GET, [](AsyncWebServerRequest *request){
 		sendSensorStateJson(request);
+	});
+
+	server.on("/api/sensor-toggle", HTTP_POST, [](AsyncWebServerRequest *request){
+		if (!request->hasParam("node", true) ||
+			!request->hasParam("sensor", true) ||
+			!request->hasParam("state", true)) {
+			request->send(400, "application/json", "{\"ok\":false,\"error\":\"missing node, sensor or state\"}");
+			return;
+		}
+
+		const int node = trimCopy(request->getParam("node", true)->value()).toInt();
+		const int sensor = trimCopy(request->getParam("sensor", true)->value()).toInt();
+		const int state = trimCopy(request->getParam("state", true)->value()).toInt();
+
+		if (node < 0 || node > 255 || sensor < 0 || sensor > 255 || (state != 0 && state != 1)) {
+			request->send(400, "application/json", "{\"ok\":false,\"error\":\"invalid node/sensor/state\"}");
+			return;
+		}
+
+		const int idx = findSensorStateIndex(static_cast<uint8_t>(node), static_cast<uint8_t>(sensor));
+		if (idx < 0 || !sensorStates[idx].used) {
+			request->send(404, "application/json", "{\"ok\":false,\"error\":\"sensor not found in cache\"}");
+			return;
+		}
+
+		if (!isBinarySwitchType(sensorStates[idx].type)) {
+			request->send(409, "application/json", "{\"ok\":false,\"error\":\"sensor type is not V_STATUS\"}");
+			return;
+		}
+
+		const bool on = (state == 1);
+		if (!sendBinarySwitchCommand(static_cast<uint8_t>(node), static_cast<uint8_t>(sensor), on)) {
+			request->send(502, "application/json", "{\"ok\":false,\"error\":\"send failed\"}");
+			return;
+		}
+
+		char timestamp[24] = {'\0'};
+		getCurrentTimeString(timestamp, sizeof(timestamp), "%H:%M:%S");
+		snprintf(sensorStates[idx].value, sizeof(sensorStates[idx].value), "%u", static_cast<unsigned>(state));
+		sensorStates[idx].value[sizeof(sensorStates[idx].value) - 1] = '\0';
+		strncpy(sensorStates[idx].time, timestamp, sizeof(sensorStates[idx].time) - 1);
+		sensorStates[idx].time[sizeof(sensorStates[idx].time) - 1] = '\0';
+
+		char json[192] = {'\0'};
+		snprintf(json, sizeof(json),
+				 "{\"ok\":true,\"node\":%d,\"sensor\":%d,\"state\":%d,\"time\":\"%s\",\"type\":\"%s\"}",
+				 node,
+				 sensor,
+				 state,
+				 timestamp,
+				 sensorStates[idx].type);
+		request->send(200, "application/json", json);
+	});
+
+	server.on("/api/node-command", HTTP_POST, [](AsyncWebServerRequest *request){
+		if (!request->hasParam("node", true) || !request->hasParam("type", true)) {
+			request->send(400, "application/json", "{\"ok\":false,\"error\":\"missing node or type\"}");
+			return;
+		}
+
+		const int node = trimCopy(request->getParam("node", true)->value()).toInt();
+		const int type = trimCopy(request->getParam("type", true)->value()).toInt();
+
+		if (node < 0 || node > 255 || type < 0 || type > 255) {
+			request->send(400, "application/json", "{\"ok\":false,\"error\":\"invalid node or type\"}");
+			return;
+		}
+
+		const uint8_t internalType = static_cast<uint8_t>(type);
+		if (!isSupportedInternalCommand(internalType)) {
+			request->send(400, "application/json", "{\"ok\":false,\"error\":\"unsupported internal command\"}");
+			return;
+		}
+
+		if (!sendInternalNodeCommand(static_cast<uint8_t>(node), internalType)) {
+			request->send(502, "application/json", "{\"ok\":false,\"error\":\"send failed\"}");
+			return;
+		}
+
+		char json[128] = {'\0'};
+		snprintf(json, sizeof(json),
+				 "{\"ok\":true,\"node\":%d,\"sensor\":255,\"cmd\":3,\"ack\":0,\"type\":%d}",
+				 node,
+				 type);
+		request->send(200, "application/json", json);
 	});
 
 	server.on("/api/node-name", HTTP_POST, [](AsyncWebServerRequest *request){
