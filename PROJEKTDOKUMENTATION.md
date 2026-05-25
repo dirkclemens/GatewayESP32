@@ -7,6 +7,8 @@
 Hauptfunktionen:
 - MySensors Gateway (ESP32, RF24)
 - Web-Oberfläche mit Server-Sent Events (Live-Updates)
+- Sensor-Schalten in der Web-UI für `V_STATUS`-Childs
+- Node-Context-Menü für MySensors Internal-Kommandos (inkl. Broadcast über Node-ID 255)
 - Telnet-Ausgabe für Live-Logs
 - OTA-Update-Unterstützung
 - NTP-Zeitsynchronisierung
@@ -214,12 +216,46 @@ UI-Struktur (5 Tabs):
   - Node-Namen lesen/schreiben
 - `GET /api/sensor-state`:
   - Letzte Sensorwerte für den Sensor-Tab
+- `POST /api/sensor-toggle`:
+  - Schaltet `V_STATUS`-Sensoren (`node`, `sensor`, `state=0|1`)
+- `POST /api/node-command`:
+  - Sendet freigegebene Internal-Kommandos (`node`, `type`)
+  - Freigegebene `type`-Werte:
+    - `13` (`I_REBOOT`)
+    - `19` (`I_PRESENTATION`)
+    - `20` (`I_DISCOVER_REQUEST`)
+    - `18` (`I_HEARTBEAT_REQUEST`)
+    - `29` (`I_SIGNAL_REPORT_REQUEST`)
 
 ### 8.3 Frontend-Verhalten
 - EventSource empfängt Live-Daten
 - `messagesjson` wird in eine tabellarische Ansicht umgewandelt
 - Ringpuffer (JavaScript CircularQueue) für die letzten 30 Meldungen
 - Die Info-Ansicht ist konsolidiert: MQTT-/Client-Infos werden direkt in den Info-Block integriert (kein separater Clients-Bereich)
+- Im Sensor-Tab:
+  - Switches nur für `V_STATUS`/`V_LIGHT`
+  - **keine** Switches für `V_LIGHT_LEVEL` (`S_LIGHT_LEVEL`)
+  - Node-Context-Menü je Karte (Reboot/Presentation/Discover/Heartbeat/Signal Report)
+  - zusätzliche Karte `#255 Gateway / Broadcast` für Kommandos an alle Nodes
+  - Context-Menü mit Viewport-Best-Fit (Flip nach oben/seitlich, Clamping und Scroll bei wenig Platz)
+
+### 8.4 MySensors-Command-Mapping (Node-Context-Menü)
+
+Nachrichtenformat:
+
+```text
+<nodeId>;255;3;0;<type>;
+```
+
+Zuordnung:
+
+- Reboot: `<nodeId>;255;3;0;13;`
+- Presentation: `<nodeId>;255;3;0;19;`
+- Discover: `<nodeId>;255;3;0;20;`
+- Heartbeat: `<nodeId>;255;3;0;18;`
+- Signal Report: `<nodeId>;255;3;0;29;`
+
+Broadcast an alle Nodes erfolgt mit `nodeId=255`.
 
 ## 9. Dateisystem (LittleFS)
 

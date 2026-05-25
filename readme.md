@@ -21,7 +21,7 @@ Die Web-Oberfläche ist über `http://<gateway-ip>/` erreichbar und enthält fü
 | Tab | Inhalt |
 |-----|--------|
 | **📨 Messages** | Live-Tabelle der letzten 30 MySensors-Nachrichten (Zeit, Node, Sensor, Cmd, Typ, Payload) |
-| **📊 Sensors** | Pro-Node-Karten mit dem letzten empfangenen Wert (`C_SET`) je Sensor inkl. Zeitstempel — Daten leben im Browser-Cache, kein ESP-RAM |
+| **📊 Sensors** | Pro-Node-Karten mit dem letzten empfangenen Wert (`C_SET`) je Sensor inkl. Zeitstempel, `V_STATUS`-Switches und Node-Context-Menü für Internal-Kommandos |
 | **ℹ️ Info** | Gateway-Statistiken (Heap, RSSI, Rx/Tx-Zähler) + Aktionen: Reboot, Reconnect, Bootlog, Log löschen |
 | **⚙️ Settings** | Laufzeit-Einstellungen (Intervall, Debug, Live-Updates, Telnet, OTA-Fenster) und Node-Namen-Verwaltung |
 | **🔧 Debug** | Telemetrie-Badges, Heap/Frag-Chart, Log-Level-Filter, Debug- und Indicator-Log, LED-Status |
@@ -46,6 +46,37 @@ Die Web-Oberfläche ist über `http://<gateway-ip>/` erreichbar und enthält fü
 ### Sensor-Tab
 
 Alle eingehenden `C_SET`-Nachrichten werden im Browser-Speicher der aktuellen Session gehalten. Beim Wechsel zwischen Tabs bleiben die Daten erhalten. Es werden keine Messwerte auf dem Gateway gespeichert.
+
+Zusätzlich:
+
+- Für Sensoren mit Typ `V_STATUS` (und `V_LIGHT`) wird ein UI-Switch angezeigt.
+- Sensoren mit `V_LIGHT_LEVEL` (z. B. `S_LIGHT_LEVEL`) bekommen **keinen** Switch.
+- Jede Node-Karte hat ein Context-Menü mit MySensors Internal-Kommandos:
+  - Reboot (`type=13`)
+  - Presentation (`type=19`)
+  - Discover (`type=20`)
+  - Heartbeat (`type=18`)
+  - Signal Report (`type=29`)
+- Es gibt eine zusätzliche Karte `#255 Gateway / Broadcast`, über die Internal-Kommandos an alle Nodes gesendet werden können.
+
+Nachrichtenformat der Internal-Kommandos:
+
+```text
+<nodeId>;255;3;0;<type>;
+```
+
+Beispiele:
+
+- Reboot an Node 23: `23;255;3;0;13;`
+- Discover Broadcast: `255;255;3;0;20;`
+
+Technischer Hinweis: Das Menü wird dynamisch im Viewport positioniert (Flip nach oben/seitlich und Best-Fit-Clamping bei kleinen Displays).
+
+### Web-API (UI)
+
+- `GET /api/sensor-state` liefert den Sensor-Cache für den Sensor-Tab.
+- `POST /api/sensor-toggle` schaltet `V_STATUS`-Sensoren (`node`, `sensor`, `state=0|1`).
+- `POST /api/node-command` sendet freigegebene Internal-Kommandos (`node`, `type`).
 
 ## Konfiguration
 
