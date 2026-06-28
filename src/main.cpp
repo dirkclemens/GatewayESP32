@@ -2038,6 +2038,15 @@ void setupWifiEventLogging()
 			gWifiForceAnyApFallback = false;
 		}
 	});
+
+	// Disable the Arduino/IDF driver-level auto-reconnect. On a WPA2/WPA3 mixed AP
+	// the ESP32 hits AUTH_FAIL (reason 202) and the driver re-issues
+	// esp_wifi_connect() every ~1 s ("WiFi Reconnect Running"), busy-looping the
+	// wifi task and starving IDLE0 -> IDF Task WDT panic (ESP_RST_TASK_WDT) reboot.
+	// Make our paced/backed-off loop_Wifi()/beginWifiConnect() the SOLE reconnect
+	// path so wifiAuthFailBackoffUntilMs can actually throttle retries.
+	WiFi.persistent(false);
+	WiFi.setAutoReconnect(false);
 }
 
 void loop_Wifi()
