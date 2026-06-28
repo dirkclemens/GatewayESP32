@@ -51,7 +51,7 @@
 #define MY_GATEWAY_ESP32
 // Set the hostname for the WiFi Client. This is the hostname
 // it will pass to the DHCP server if not static.
-#define MY_HOSTNAME "GatewayESP32Wroom"
+#define MY_HOSTNAME "GatewayESP32"
 
 // Enable UDP communication
 // #define MY_USE_UDP
@@ -165,6 +165,9 @@ boolean alertSent = false;
 #include <freertos/task.h>
 #include <freertos/semphr.h>
 #include <stdio.h>
+#ifdef CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH
+#include "esp_core_dump.h"
+#endif
 
 // /////// /////////////////////////////////////////////////////////////////////
 // Initialize message types
@@ -190,11 +193,14 @@ bool sendBinaryActuatorCommand(uint8_t nodeId, uint8_t sensorId, bool on)
 bool sendInternalNodeCommand(uint8_t nodeId, uint8_t internalType)
 {
 	MyMessage cmd(255, V_VAR1);
+	cmd.setSender(getNodeId());
 	cmd.setDestination(nodeId);
 	cmd.setSensor(255);
 	cmd.setCommand(C_INTERNAL);
 	cmd.setType(internalType);
-	return send(cmd.set(""));
+	cmd.setRequestEcho(false);
+	cmd.set("");
+	return _sendRoute(cmd);
 }
 
 
@@ -304,6 +310,27 @@ static int lastIndicatorCode = -1;
 
 static SemaphoreHandle_t gStatsMutex = nullptr;
 static TaskHandle_t gSystemTaskHandle = nullptr;
+static TaskHandle_t gMySensorsTaskHandle = nullptr;
+
+static const char *LAST_STATE_FILE    = "/last_state.json";
+static const char *COREDUMP_INFO_FILE = "/coredump_info.txt";
+
+static const uint32_t RTC_SNAPSHOT_MAGIC = 0xC0DECAFE;
+
+struct RtcSnapshot {
+	uint32_t magic;
+	uint32_t epoch;
+	uint32_t uptime_s;
+	uint32_t heap;
+	uint32_t max_block;
+	uint32_t sys_stack_hwm;
+	uint32_t mys_stack_hwm;
+	uint8_t  frag;
+	int8_t   rssi;
+	int8_t   wifi_status;
+	char     ts[22];
+};
+RTC_DATA_ATTR static RtcSnapshot gRtcSnapshot;
 static volatile uint32_t gSystemHeartbeatMs = 0;
 static volatile uint32_t gMySensorsHeartbeatMs = 0;
 static volatile uint32_t gSystemLoopCount = 0;
@@ -384,6 +411,9 @@ static void loopMySensorsCore();
 static void persistPlannedRestartMarker(const char *cause);
 static bool readTextFile(const char *path, char *out, size_t outSize);
 static bool writeTextFile(const char *path, const char *text);
+static void writeLastStateSnapshot();
+static void readAndSaveCoreDump();
+static void consumeRtcSnapshot();
 static bool applyBootLogMaxEntries(uint32_t maxEntries, bool persist);
 static void loadBootLogMaxEntriesFromStorage();
 static bool applyWifiAuthFailBackoffMs(uint32_t backoffMs, bool persist);
@@ -458,6 +488,20 @@ static void checkTaskHealthWatchdog()
 				  static_cast<unsigned long>(gSystemLoopCount),
 				  static_cast<unsigned long>(gMySensorsLoopCount));
 		persistPlannedRestartMarker("task-watchdog-mysensors-stall");
+		delay(100);
+		ESP.restart();
+	}
+
+	// Also guard the system task (core 0). Note: the IDF Task WDT (5 s) will
+	// usually fire first if core 0 is fully starved, but this still produces a
+	// clean planned restart for slow stalls that do not trip the IDF WDT.
+	if (sysBeat != 0 && sysAge > TASK_HEALTH_STALL_MS) {
+		dbgprintf(ico_error,
+				  "[TASK-WD] System core stalled (age=%lu ms, loops sys=%lu my=%lu)",
+				  static_cast<unsigned long>(sysAge),
+				  static_cast<unsigned long>(gSystemLoopCount),
+				  static_cast<unsigned long>(gMySensorsLoopCount));
+		persistPlannedRestartMarker("task-watchdog-system-stall");
 		delay(100);
 		ESP.restart();
 	}
@@ -619,24 +663,20 @@ struct ArcStats_t {
     unsigned success;   ///< success rate in percent
 } arcStats;
 
+// NOTE: indexed by esp_reset_reason() (the esp_reset_reason_t enum), NOT the
+// ROM-level rtc_get_reset_reason() codes. Keep this in sync with esp_reset_reason_t.
 const char* reset_reasons_esp32[] = {
-	"0: none",
-	"1: Vbat power on reset",
-	"2: unknown",
-	"3: Software reset digital core",
-	"4: Legacy watch dog reset digital core",
-	"5: Deep Sleep reset digital core",
-	"6: Reset by SLC module, reset digital core",
-	"7: Timer Group0 Watch dog reset digital core",
-	"8: Timer Group1 Watch dog reset digital core",
-	"9: RTC Watch dog Reset digital core",
-	"10: Instrusion tested to reset CPU",
-	"11: Time Group reset CPU",
-	"12: Software reset CPU",
-	"13: RTC Watch dog Reset CPU",
-	"14: for APP CPU, reseted by PRO CPU",
-	"15: Reset when the vdd voltage is not stable",
-	"16: RTC Watch dog reset digital core and rtc module"
+	"0: ESP_RST_UNKNOWN (cannot be determined)",
+	"1: ESP_RST_POWERON (power-on / brownout)",
+	"2: ESP_RST_EXT (external pin reset)",
+	"3: ESP_RST_SW (software esp_restart)",
+	"4: ESP_RST_PANIC (exception/panic)",
+	"5: ESP_RST_INT_WDT (interrupt watchdog)",
+	"6: ESP_RST_TASK_WDT (task watchdog)",
+	"7: ESP_RST_WDT (other watchdog)",
+	"8: ESP_RST_DEEPSLEEP (wake from deep sleep)",
+	"9: ESP_RST_BROWNOUT (brownout)",
+	"10: ESP_RST_SDIO (reset over SDIO)"
 };
 
 static uint8_t getResetReasonCode()
@@ -818,6 +858,104 @@ static void removeFileIfExists(const char *path)
 		return;
 	}
 	GATEWAY_FS.remove(path);
+}
+
+static void writeLastStateSnapshot()
+{
+	// Write only to RTC memory — survives warm resets (panic, watchdog) with zero flash wear.
+	// consumeRtcSnapshot() flushes this to SPIFFS once on the following crash boot.
+	gRtcSnapshot.magic         = RTC_SNAPSHOT_MAGIC;
+	gRtcSnapshot.epoch         = static_cast<uint32_t>(time(nullptr));
+	gRtcSnapshot.uptime_s      = millis() / 1000UL;
+	gRtcSnapshot.heap          = ESP.getFreeHeap();
+	gRtcSnapshot.frag          = static_cast<uint8_t>(getHeapFragmentationPct());
+	gRtcSnapshot.max_block     = getMaxFreeBlockBytes();
+	gRtcSnapshot.rssi          = static_cast<int8_t>(WiFi.RSSI());
+	gRtcSnapshot.wifi_status   = static_cast<int8_t>(WiFi.status());
+	gRtcSnapshot.sys_stack_hwm = gSystemTaskHandle    ? uxTaskGetStackHighWaterMark(gSystemTaskHandle)    : 0U;
+	gRtcSnapshot.mys_stack_hwm = gMySensorsTaskHandle ? uxTaskGetStackHighWaterMark(gMySensorsTaskHandle) : 0U;
+	getCurrentTimeString(gRtcSnapshot.ts, sizeof(gRtcSnapshot.ts), "%Y-%m-%d %H:%M:%S");
+}
+
+static void consumeRtcSnapshot()
+{
+	if (gRtcSnapshot.magic != RTC_SNAPSHOT_MAGIC) {
+		return; // no valid snapshot: RTC was cleared by power cycle, or firmware never ran before
+	}
+
+	// Only flush to SPIFFS on unplanned crash resets
+	const auto reason = static_cast<esp_reset_reason_t>(gResetReasonCode);
+	const bool isCrash = (reason == ESP_RST_PANIC   || reason == ESP_RST_INT_WDT ||
+	                      reason == ESP_RST_TASK_WDT || reason == ESP_RST_WDT);
+	if (isCrash) {
+		char json[512] = {'\0'};
+		snprintf(json, sizeof(json),
+			"{\"ts\":\"%s\",\"epoch\":%lu,\"uptime_s\":%lu,"
+			"\"heap\":%lu,\"frag\":%u,\"max_block\":%lu,"
+			"\"rssi\":%d,\"wifi\":%d,"
+			"\"sys_stack_hwm\":%lu,\"mys_stack_hwm\":%lu}",
+			gRtcSnapshot.ts,
+			static_cast<unsigned long>(gRtcSnapshot.epoch),
+			static_cast<unsigned long>(gRtcSnapshot.uptime_s),
+			static_cast<unsigned long>(gRtcSnapshot.heap),
+			static_cast<unsigned>(gRtcSnapshot.frag),
+			static_cast<unsigned long>(gRtcSnapshot.max_block),
+			static_cast<int>(gRtcSnapshot.rssi),
+			static_cast<int>(gRtcSnapshot.wifi_status),
+			static_cast<unsigned long>(gRtcSnapshot.sys_stack_hwm),
+			static_cast<unsigned long>(gRtcSnapshot.mys_stack_hwm));
+		if (writeTextFile(LAST_STATE_FILE, json)) {
+			dbgprintf(ico_warning, "[LASTSTATE] pre-crash snapshot saved: %s", json);
+		} else {
+			dbgprintln(ico_error, "[LASTSTATE] failed to save pre-crash snapshot");
+		}
+	}
+
+	// Always invalidate so stale data does not appear on subsequent normal boots
+	gRtcSnapshot.magic = 0;
+}
+
+static void readAndSaveCoreDump()
+{
+#ifdef CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH
+	const esp_err_t chk = esp_core_dump_image_check();
+	if (chk != ESP_OK) {
+		dbgprintln(ico_info, "[COREDUMP] no valid core dump in flash");
+		removeFileIfExists(COREDUMP_INFO_FILE);
+		return;
+	}
+
+	esp_core_dump_summary_t summary = {};
+	const esp_err_t err = esp_core_dump_get_summary(&summary);
+
+	char info[512] = {'\0'};
+	if (err == ESP_OK) {
+		char btStr[192] = {'\0'};
+		for (uint32_t i = 0; i < summary.exc_bt_info.depth && i < 8U; i++) {
+			char addr[14];
+			snprintf(addr, sizeof(addr), i ? " 0x%08lx" : "0x%08lx",
+					 static_cast<unsigned long>(summary.exc_bt_info.bt[i]));
+			strncat(btStr, addr, sizeof(btStr) - strlen(btStr) - 1U);
+		}
+		snprintf(info, sizeof(info),
+			"task=%s exc_cause=%lu exc_pc=0x%08lx exc_vaddr=0x%08lx corrupted=%d backtrace=%s",
+			summary.exc_task,
+			static_cast<unsigned long>(summary.ex_info.exc_cause),
+			static_cast<unsigned long>(summary.exc_pc),
+			static_cast<unsigned long>(summary.ex_info.exc_vaddr),
+			summary.exc_bt_info.corrupted ? 1 : 0,
+			btStr);
+	} else {
+		snprintf(info, sizeof(info), "get_summary_err=0x%x", static_cast<unsigned>(err));
+	}
+
+	if (writeTextFile(COREDUMP_INFO_FILE, info)) {
+		dbgprintf(ico_warning, "[COREDUMP] saved: %s", info);
+	} else {
+		dbgprintln(ico_error, "[COREDUMP] failed to save to SPIFFS");
+	}
+	esp_core_dump_image_erase();
+#endif
 }
 
 static bool appendBootLogBounded(const char *line)
@@ -1527,6 +1665,7 @@ static const uint32_t WIFI_AUTHFAIL_BACKOFF_MIN_MS = 5000U;
 static const uint32_t WIFI_AUTHFAIL_BACKOFF_MAX_MS = 300000U;
 static const uint32_t WIFI_AUTHFAIL_BACKOFF_THRESHOLD_MIN = 2U;
 static const uint32_t WIFI_AUTHFAIL_BACKOFF_THRESHOLD_MAX = 20U;
+static bool gMdnsRunning = false;
 static bool gWifiRepeaterBssidLocked = false;
 static uint8_t gWifiRepeaterBssid[6] = {0};
 static char gWifiRepeaterBssidText[18] = {'\0'};
@@ -1731,6 +1870,32 @@ bool setWifiAuthFailBackoffThreshold(uint32_t threshold)
 	return applyWifiAuthFailBackoffThreshold(threshold, true);
 }
 
+static void startMdns()
+{
+	if (WiFi.status() != WL_CONNECTED) {
+		return;
+	}
+	if (gMdnsRunning) {
+		MDNS.end();
+		gMdnsRunning = false;
+	}
+	if (!MDNS.begin(MY_HOSTNAME)) {
+		dbgprintln(ico_error, "[mDNS] MDNS.begin() failed");
+		return;
+	}
+#ifdef WWW
+	MDNS.addService("http", "tcp", WWW_PORT);
+#endif
+#ifdef TELNET
+	MDNS.addService("telnet", "tcp", TELNET_PORT);
+#endif
+#ifdef OTA
+	MDNS.addService("arduino", "tcp", 3232);
+#endif
+	gMdnsRunning = true;
+	dbgprintf(ico_ok, "[mDNS] started: %s.local", MY_HOSTNAME);
+}
+
 static void beginWifiConnect()
 {
 #if defined(MY_WIFI_SSID) && defined(MY_WIFI_PASSWORD)
@@ -1901,6 +2066,7 @@ void loop_Wifi()
 				  static_cast<int>(status),
 				  WiFi.RSSI());
 		requestNtpSync(true);
+		startMdns();
 	}
 
 	if (wifiAuthFailFallbackPending) {
@@ -2473,6 +2639,7 @@ void indication(const indication_t indicator)
 //
 void setup()
 {
+	gMySensorsTaskHandle = xTaskGetCurrentTaskHandle();
 	gResetReasonCode = getResetReasonCode();
 	captureResetReasonRaw();
 	applyTimeZone();
@@ -2525,6 +2692,8 @@ void setup()
 	setup_WebServer();
 #endif // WWW
 
+	startMdns();
+
 #ifdef OTA
 	setup_OTA();
 #endif // OTA
@@ -2538,6 +2707,8 @@ void setup()
 	gatewayFsBegin();// Filesystem mounten
 	initBootCounter();
 	consumeLastRestartMarker();
+	consumeRtcSnapshot();
+	readAndSaveCoreDump();
 
 	// initialize statistics
     initStats();
@@ -2703,7 +2874,7 @@ static void loopSystemCore()
 		char timestamp[22];
 		getCurrentTimeString(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S");
 		uint32_t heap = ESP.getFreeHeap();
-		if ((alertSent == false) && (heap < 10.0))
+		if ((alertSent == false) && (heap < 10240UL))
 		{
 			pushover("Heap size < 10Kb !!!");
 			alertSent = true;
@@ -2783,6 +2954,14 @@ static void loopSystemCore()
 			updateWebStats();
 		}
 
+	}
+
+	{
+		static unsigned long lastSnapshotMs = 0;
+		if (millis() - lastSnapshotMs >= 300000UL) {
+			lastSnapshotMs = millis();
+			writeLastStateSnapshot();
+		}
 	}
 
 }
