@@ -39,6 +39,17 @@
 // On weak links, disabling modem sleep often reduces beacon timeout events.
 #define WIFI_DISABLE_POWERSAVE 1
 
+// Static IP (comment out WITH_STATIC_IP to fall back to DHCP).
+// DNS1 must be a real resolver because the NTP_SERVER entries are hostnames.
+#define WITH_STATIC_IP
+#ifdef WITH_STATIC_IP
+  #define WIFI_STATIC_IP      192, 168, 2, 188
+  #define WIFI_STATIC_GATEWAY 192, 168, 2, 1
+  #define WIFI_STATIC_SUBNET  255, 255, 255, 0
+  #define WIFI_STATIC_DNS1    192, 168, 2, 1
+  #define WIFI_STATIC_DNS2    0, 0, 0, 0
+#endif
+
 // enter your time zone (https://remotemonitoringsystems.ca/time-zone-abbreviations.php)
 static const char TZ_INFO[] = "CET-1CEST-2,M3.5.0/02:00:00,M10.5.0/03:00:00";
 static const char * const NTP_SERVER[] = {"fritz.box", "de.pool.ntp.org", "ptbtime1.ptb.de", "europe.pool.ntp.org"};

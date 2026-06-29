@@ -1896,8 +1896,26 @@ static void startMdns()
 	dbgprintf(ico_ok, "[mDNS] started: %s.local", MY_HOSTNAME);
 }
 
+// Apply the fixed station IP/gateway/subnet/DNS. Must be re-applied on every
+// connect: a WiFi.mode(WIFI_OFF) cycle (stage-1 recovery) clears the IP config,
+// and we also call this before the first association from before().
+static void applyStaticIpConfig()
+{
+#ifdef WITH_STATIC_IP
+	const IPAddress ip(WIFI_STATIC_IP);
+	const IPAddress gw(WIFI_STATIC_GATEWAY);
+	const IPAddress sn(WIFI_STATIC_SUBNET);
+	const IPAddress dns1(WIFI_STATIC_DNS1);
+	const IPAddress dns2(WIFI_STATIC_DNS2);
+	if (!WiFi.config(ip, gw, sn, dns1, dns2)) {
+		dbgprintln(ico_error, "[WiFi] static IP config failed");
+	}
+#endif
+}
+
 static void beginWifiConnect()
 {
+	applyStaticIpConfig();
 #if defined(MY_WIFI_SSID) && defined(MY_WIFI_PASSWORD)
 	if (gWifiRepeaterBssidLocked && !gWifiForceAnyApFallback) {
 		dbgprintf(ico_info, "[WiFi] connect using locked repeater BSSID %s", gWifiRepeaterBssidText);
@@ -2378,6 +2396,10 @@ static void sendExternalHeartbeat()
 //
 void before()
 {
+	// Runs before MySensors initialises WiFi, so the very first association
+	// already uses the fixed IP (and a real DNS server for NTP hostnames).
+	WiFi.mode(WIFI_STA);
+	applyStaticIpConfig();
 }
 //---------------------------------------------------------------------
 #pragma endregion
