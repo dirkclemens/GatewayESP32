@@ -27,6 +27,8 @@ bool setWifiTxPowerQdBm(int32_t qdbm);
 bool setWifiRepeaterBssid(const String &bssid);
 const char *getWifiRepeaterBssid();
 bool isWifiRepeaterBssidLocked();
+void requestWifiBssidSteer();   // reconnect if not on the locked BSSID (handled in loop_Wifi)
+void requestWifiReconnect();    // unconditional reconnect via the lock-aware path
 const char *getNodeNameById(uint8_t nodeId);
 bool sendBinaryActuatorCommand(uint8_t nodeId, uint8_t sensorId, bool on);
 bool sendInternalNodeCommand(uint8_t nodeId, uint8_t internalType);

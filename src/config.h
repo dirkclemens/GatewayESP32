@@ -53,6 +53,9 @@
 #define CFG_WIFI_TIMEOUT_CYCLES_BEFORE_RESTART 1U
 #define CFG_WIFI_AUTHFAIL_BACKOFF_MS 60000UL
 #define CFG_WIFI_AUTHFAIL_STREAK_BACKOFF_THRESHOLD 5U
+// With a BSSID lock set: if the locked AP is not reached within this time after a
+// disconnect (AP off, out of range, wrong BSSID), allow any AP of the same SSID.
+#define CFG_WIFI_BSSID_LOCK_FALLBACK_MS 45000UL
 
 // On weak links, disabling modem sleep often reduces beacon timeout events.
 #define WIFI_DISABLE_POWERSAVE 1

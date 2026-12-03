@@ -161,6 +161,15 @@ boolean alertSent = false;
 #define CHILD_ID_UPTIME 197
 
 ////////////////////////////////////////////////////////////////////////
+// BSSID for the MySensors library's own WiFi.begin(): it does the first
+// association and, on core 1, calls WiFi.begin() about once a second while WiFi
+// is down. A plain begin() there would override (and abort) every lock-aware
+// attempt of loop_Wifi(), so the library gets the lock too: the locked repeater
+// BSSID, or NULL (= any AP of the SSID) when no lock is set or the fallback is active.
+const uint8_t *getWifiConnectBssid();
+#define MY_WIFI_BSSID getWifiConnectBssid()
+
+////////////////////////////////////////////////////////////////////////
 // includes
 #include <MySensors.h>
 #include <freertos/FreeRTOS.h>
@@ -1673,6 +1682,10 @@ static bool gWifiRepeaterBssidLocked = false;
 static uint8_t gWifiRepeaterBssid[6] = {0};
 static char gWifiRepeaterBssidText[18] = {'\0'};
 static bool gWifiForceAnyApFallback = false;
+// Set from web handlers (async_tcp task), consumed by loop_Wifi() on core 0.
+static volatile bool gWifiSteerRequested = false;      // reconnect only if not on the locked BSSID
+static volatile bool gWifiReconnectRequested = false;  // reconnect unconditionally
+static bool gWifiSteerBootCheckDone = false;           // one automatic check after the first connect
 static uint32_t gWifiAuthFailBackoffMs = CFG_WIFI_AUTHFAIL_BACKOFF_MS;
 static uint8_t gWifiAuthFailBackoffThreshold = static_cast<uint8_t>(CFG_WIFI_AUTHFAIL_STREAK_BACKOFF_THRESHOLD);
 
@@ -1687,6 +1700,7 @@ static const unsigned long WIFI_BEGIN_MAX_INTERVAL_MS = CFG_WIFI_RECONNECT_MAX_I
 static const unsigned long WIFI_STACK_RECOVERY_MS = CFG_WIFI_STACK_RECOVERY_MS;
 static const unsigned long WIFI_RECONNECT_TIMEOUT_MS = CFG_WIFI_RECONNECT_TIMEOUT_MS;
 static const uint8_t WIFI_TIMEOUT_CYCLES_BEFORE_RESTART = static_cast<uint8_t>(CFG_WIFI_TIMEOUT_CYCLES_BEFORE_RESTART);
+static const unsigned long WIFI_BSSID_LOCK_FALLBACK_MS = CFG_WIFI_BSSID_LOCK_FALLBACK_MS;
 
 
 static bool parseBssidString(const char *text, uint8_t out[6], char normalized[18])
@@ -1765,6 +1779,23 @@ static bool applyWifiRepeaterBssid(const String &bssid, bool persist)
 bool setWifiRepeaterBssid(const String &bssid)
 {
 	return applyWifiRepeaterBssid(bssid, true);
+}
+
+// Both only set a flag: the actual disconnect happens in loop_Wifi() on core 0,
+// and the paced reconnect path (beginWifiConnect) then applies the BSSID lock.
+void requestWifiBssidSteer()
+{
+	gWifiSteerRequested = true;
+}
+
+void requestWifiReconnect()
+{
+	gWifiReconnectRequested = true;
+}
+
+const uint8_t *getWifiConnectBssid()
+{
+	return (gWifiRepeaterBssidLocked && !gWifiForceAnyApFallback) ? gWifiRepeaterBssid : nullptr;
 }
 
 static void loadWifiRepeaterBssidFromStorage()
@@ -2159,6 +2190,43 @@ void setupWifiEventLogging()
 	WiFi.setAutoReconnect(false);
 }
 
+// Called while connected. Once after boot and on request (Settings save, /reconnect)
+// check whether we sit on the locked AP -- we may not, e.g. after an any-AP fallback
+// or when the lock was just changed. If not, drop the link: the reconnect paths
+// (beginWifiConnect() and the MySensors library via MY_WIFI_BSSID) honour the lock
+// and fall back to any AP after WIFI_BSSID_LOCK_FALLBACK_MS.
+static void processWifiSteerRequests()
+{
+	bool check = gWifiSteerRequested;
+	gWifiSteerRequested = false;
+	if (!gWifiSteerBootCheckDone) {
+		gWifiSteerBootCheckDone = true;
+		check = true;
+	}
+	const bool force = gWifiReconnectRequested;
+	gWifiReconnectRequested = false;
+
+	if (force) {
+		dbgprintf(ico_info,
+				  "[WiFi] reconnect requested (current BSSID %s, RSSI %d)",
+				  WiFi.BSSIDstr().c_str(),
+				  WiFi.RSSI());
+	} else if (check && gWifiRepeaterBssidLocked) {
+		const uint8_t *cur = WiFi.BSSID();
+		if (cur != nullptr && memcmp(cur, gWifiRepeaterBssid, sizeof(gWifiRepeaterBssid)) == 0) {
+			return;
+		}
+		dbgprintf(ico_warning,
+				  "[WiFi] connected to %s (RSSI %d) but BSSID lock is %s -> reconnect to locked AP",
+				  WiFi.BSSIDstr().c_str(),
+				  WiFi.RSSI(),
+				  gWifiRepeaterBssidText);
+	} else {
+		return;
+	}
+	WiFi.disconnect(false, false);
+}
+
 void loop_Wifi()
 {
 	const unsigned long now = millis();
@@ -2233,6 +2301,7 @@ void loop_Wifi()
 		gWifiForceAnyApFallback = false;
 		counter = 0;
 		wifiLastStatus = status;
+		processWifiSteerRequests();
 		return;
 	}
 
@@ -2240,6 +2309,20 @@ void loop_Wifi()
 	{
 		wifiReconnectFirstFailMs = now;
 		logWifiStatus("connection lost - starting reconnect sequence");
+	}
+
+	// Locked AP not reachable (off, out of range, wrong BSSID, NO_AP_FOUND...):
+	// fall back to any AP of the same SSID instead of running into stage-1
+	// recovery / reboot. AUTH_FAIL is handled faster by wifiAuthFailFallbackPending.
+	if (gWifiRepeaterBssidLocked && !gWifiForceAnyApFallback &&
+		(now - wifiReconnectFirstFailMs) >= WIFI_BSSID_LOCK_FALLBACK_MS)
+	{
+		dbgprintf(ico_warning,
+				  "[WiFi] locked BSSID %s not reached within %lu ms -> allow any AP of the same SSID",
+				  gWifiRepeaterBssidText,
+				  WIFI_BSSID_LOCK_FALLBACK_MS);
+		gWifiForceAnyApFallback = true;
+		wifiNextBeginAllowedMs = now;
 	}
 
 	// log status transitions for diagnostics
@@ -2586,6 +2669,10 @@ void before()
 	// Runs before MySensors initialises WiFi, so the very first association
 	// already uses the fixed IP (and a real DNS server for NTP hostnames).
 	WiFi.mode(WIFI_STA);
+	// NOTE: do not switch to WIFI_ALL_CHANNEL_SCAN. MySensors re-issues WiFi.begin()
+	// about once a second while disconnected; a full-channel scan takes longer than
+	// that, gets restarted every time and never completes (gateway stayed offline).
+	// AP choice is made via the BSSID lock instead (MY_WIFI_BSSID hook above).
 	applyStaticIpConfig();
 	// before() runs ahead of setup(), so the persisted TX power has to be read
 	// here to already cover the first association -- MySensors does that one with
@@ -2594,6 +2681,9 @@ void before()
 	gatewayFsBegin();
 	loadWifiTxPowerFromStorage();
 	applyWifiTxPowerToRadio();
+	// The BSSID lock must be known before MySensors' first WiFi.begin() (which
+	// happens between before() and setup()), see getWifiConnectBssid().
+	loadWifiRepeaterBssidFromStorage();
 }
 //---------------------------------------------------------------------
 #pragma endregion
@@ -2872,7 +2962,6 @@ void setup()
 	WiFi.setSleep(false);
 #endif
 	gatewayFsBegin();
-	loadWifiRepeaterBssidFromStorage();
 	loadWifiAuthFailBackoffFromStorage();
 	loadWifiAuthFailBackoffThresholdFromStorage();
 	loadBootLogMaxEntriesFromStorage();

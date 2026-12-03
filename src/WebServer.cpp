@@ -1296,6 +1296,8 @@ void setup_WebServer()
 				request->send(400, "application/json", "{\"ok\":false,\"error\":\"invalid BSSID format, expected XX:XX:XX:XX:XX:XX\"}");
 				return;
 			}
+			// Takes effect right away: loop_Wifi() reconnects if we are not on the locked AP.
+			requestWifiBssidSteer();
 		}
 		if (request->hasParam("bootlogMax", true)) {
 			const String v = trimCopy(request->getParam("bootlogMax", true)->value());
@@ -1475,9 +1477,9 @@ void setup_WebServer()
 	});
 
 	server.on("/reconnect", HTTP_GET, [](AsyncWebServerRequest *request){
-		// server.send(304, "message/http");
-		WiFi.reconnect();
-		delay(2000);
+		// Not WiFi.reconnect(): that reuses the plain connect config and ignores the
+		// BSSID lock. loop_Wifi() drops the link and reconnects via beginWifiConnect().
+		requestWifiReconnect();
 		request->send_P(200, "text/html", index_html, processor);
 	});
 

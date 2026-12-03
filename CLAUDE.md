@@ -25,6 +25,10 @@ pio device monitor
 pio run -e esp32_devkitc_serial_debug -t upload
 ```
 
+The USB serial port name depends on the cable/hub (`/dev/cu.usbserial-0001`, `-2410`, `-2420` seen); check `ls /dev/cu.usb*` and pass `--upload-port` if it differs from `platformio.ini`.
+
+**Never OTA a change that affects WiFi connecting without testing it on a USB-connected board first** — if the gateway cannot join WiFi, OTA is gone and only USB recovers it.
+
 **Environments:** `esp32_devkitc_serial_release` (default), `esp32_devkitc_serial_debug`, `esp32_devkitc_ota_release`, `esp32_devkitc_ota_debug`. The `esp32_devkitc_serial` and `esp32_devkitc_ota` aliases point to the release variants.
 
 ## Required: credentials.h
@@ -119,7 +123,7 @@ The Arduino/IDF driver auto-reconnect is **disabled** (`WiFi.setAutoReconnect(fa
 
 Static IP is configured behind `WITH_STATIC_IP` in `config.h` (IP/gateway/subnet + **DNS** — DNS is required because `NTP_SERVER[]` are hostnames). `applyStaticIpConfig()` is applied in `before()` (first association) and re-applied in `beginWifiConnect()` (a `WiFi.mode(WIFI_OFF)` recovery clears IP config). Comment out the flag for DHCP.
 
-**Known gap — BSSID lock does not steer the initial connect:** the first association is made by the MySensors library with a plain `WiFi.begin(ssid, pass)` (no BSSID); the lock in `beginWifiConnect()` only applies on a firmware-driven reconnect, and the `/reconnect` endpoint calls `WiFi.reconnect()` (ignores the lock). See `PROJEKTDOKUMENTATION.md` §14.1/§16. Note the ESP32 is 2.4 GHz-only — a 5 GHz BSSID is never reachable.
+**AP selection / BSSID lock steering:** the first association is made by the MySensors library, which also re-issues `WiFi.begin(ssid, pass, 0, MY_WIFI_BSSID)` about once a second on core 1 while WiFi is down (a second reconnect path competing with `loop_Wifi()`). So `main.cpp` defines `MY_WIFI_BSSID` as `getWifiConnectBssid()` before `#include <MySensors.h>` (locked BSSID, or NULL when unlocked/fallback active), and the lock is loaded in `before()` because the first begin happens between `before()` and `setup()`. **Never set `WIFI_ALL_CHANNEL_SCAN`**: the full scan takes >1 s, is restarted by every library begin() and never completes — this kept the gateway offline after an OTA. If a BSSID lock is set, `processWifiSteerRequests()` (called from the connected branch of `loop_Wifi()`) checks once after boot — and again after saving a BSSID in Settings — whether `WiFi.BSSID()` matches the lock; if not it calls `WiFi.disconnect()` and the regular paced reconnect path (`beginWifiConnect()`) connects with the lock. `/reconnect` uses the same path (`requestWifiReconnect()`), not `WiFi.reconnect()`. Safety net: if the locked AP is not reached within `CFG_WIFI_BSSID_LOCK_FALLBACK_MS` (45 s) — or after 3× AUTH_FAIL — `gWifiForceAnyApFallback` allows any AP of the SSID until the next successful connect. Limitation: the fallback only triggers while *disconnected* — a lock on an AP that associates but is unusably weak (seen: −91 dBm) stays stuck. Note the ESP32 is 2.4 GHz-only — a 5 GHz BSSID is never reachable. Observed 12/2026: WPA2/WPA3-mixed AP → repeated AUTH_FAIL + Task WDT; WPA2-only repeater fritzi-unten (`7C:FF:4D:FF:E2:4A`) → stable. Keep the gateway locked to a WPA2-only AP.
 
 ### mDNS
 

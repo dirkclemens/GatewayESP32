@@ -226,8 +226,12 @@ Damit sind ungeplante Abstürze besser von absichtlich ausgelösten Neustarts un
 - Statische IP über `WITH_STATIC_IP` in `src/config.h` (inkl. **DNS**, da NTP Hostnamen nutzt);
   auskommentieren = DHCP.
 - Der ESP32 ist **2,4-GHz-only**. Wenn das Gateway am „falschen“ (entfernten) AP hängt, prüfen,
-  ob der nähere AP/Repeater 2,4 GHz anbietet. Details und der bekannte BSSID-Lock-Vorbehalt:
-  `PROJEKTDOKUMENTATION.md` §14.1 / §16.
+  ob der nähere AP/Repeater 2,4 GHz anbietet. Ohne Lock nimmt das Gateway den zuerst
+  gefundenen AP; mit BSSID-Lock (Settings) verbindet es beim Start bzw. direkt nach dem Speichern
+  gezielt mit diesem AP (Fallback auf beliebigen AP nach 45 s). Details: `PROJEKTDOKUMENTATION.md` §14.1.
+- **WPA-Modus:** Mit einem WPA2/WPA3-Mixed-AP hatte das Gateway wiederholt `AUTH_FAIL` mit
+  Task-Watchdog-Reboots, mit einem WPA2-only-AP (CCMP) läuft es stabil. Empfehlung: Gateway per
+  BSSID-Lock an einen WPA2-only-AP binden.
 
 ### Dateizugriff auf SPIFFS
 

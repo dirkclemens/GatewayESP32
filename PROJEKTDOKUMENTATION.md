@@ -171,8 +171,17 @@ WLAN-Recovery-Strategie:
   Damit ist die getaktete, mit Backoff versehene Logik in `loop_Wifi()`/`beginWifiConnect()`
   alleiniger Reconnect-Pfad (Hintergrund: Task-WDT-Reboots durch AUTH_FAIL, siehe §14).
 - **BSSID-Lock** (optional, über Settings-UI): pinnt auf eine feste AP-BSSID, persistiert in
-  `/wifi_repeater_bssid.txt`. Einschränkung beim Erstverbindungsaufbau siehe §14. Der ESP32
-  ist 2,4-GHz-only — eine 5-GHz-BSSID ist nie erreichbar.
+  `/wifi_repeater_bssid.txt`. Greift auch für den Erstverbindungsaufbau (gesteuerter Reconnect
+  nach dem MySensors-Connect, siehe §14.1) und sofort nach dem Speichern. Ist der gesperrte AP
+  45 s (`CFG_WIFI_BSSID_LOCK_FALLBACK_MS`) nicht erreichbar, wird bis zum nächsten erfolgreichen
+  Connect jeder AP der SSID zugelassen. Der ESP32 ist 2,4-GHz-only — eine 5-GHz-BSSID ist nie
+  erreichbar.
+- **AP-Auswahl:** Ohne Lock nimmt der ESP32 (Fast-Scan) den *ersten* gefundenen AP der SSID —
+  im Fritz-Mesh mit gleichem Kanal praktisch Zufall. Mit Lock übergibt `main.cpp` die BSSID über
+  `#define MY_WIFI_BSSID getWifiConnectBssid()` auch an das `WiFi.begin()` der MySensors-Bibliothek,
+  die bei fehlender Verbindung etwa sekündlich selbst neu verbindet. **Kein
+  `WIFI_ALL_CHANNEL_SCAN` verwenden:** Der Vollscan dauert >1 s, wird durch jedes `WiFi.begin()`
+  der Bibliothek neu gestartet und wird nie fertig (Gateway blieb nach OTA offline).
 
 ### 7.3 Inclusion/LED
 - Inclusion-Feature aktiv
@@ -376,15 +385,41 @@ Regelmäßig publiziert:
   esptool im Download-Modus ist der Chip stabil, nur im Run-Modus bricht er ein. Abhilfe:
   belastbare Stromquelle und **Stützkondensator am nRF24L01+** (10–47 µF direkt an VCC/GND).
   Ein einbrechender 3,3-V-Rail verschlechtert zusätzlich die WLAN-Assoziation.
-- **BSSID-Lock greift nicht beim Erstverbindungsaufbau (Designlücke, offen):** Der erste
-  WLAN-Connect erfolgt durch die MySensors-Bibliothek ohne BSSID. Der BSSID-Lock aus
-  `beginWifiConnect()` wirkt nur bei einem firmware-getriebenen Reconnect (nach einem echten
-  Verbindungsabbruch). Zusätzlich nutzt der `/reconnect`-Endpunkt `WiFi.reconnect()` und
-  ignoriert den Lock. Folge: Das Gateway bleibt ggf. am stärksten/zuerst gescannten AP,
-  selbst wenn per Lock eine andere BSSID gewünscht ist. **Hinweis zu Fritz-BSSIDs:** BSSIDs,
+- **BSSID-Lock beim Erstverbindungsaufbau (behoben):** Der erste WLAN-Connect erfolgt durch
+  die MySensors-Bibliothek ohne BSSID; der Lock aus `beginWifiConnect()` wirkte früher nur bei
+  einem firmware-getriebenen Reconnect, `/reconnect` nutzte `WiFi.reconnect()` und ignorierte
+  ihn ebenfalls. Folge war, dass das Gateway an einem entfernten AP (RSSI ≈ −71 dBm) hängen
+  blieb, obwohl der Repeater fritzi-unten 1,5 m daneben stand. Jetzt: (1) die BSSID wird in `before()` geladen und per
+  `MY_WIFI_BSSID`-Hook auch dem `WiFi.begin()` der MySensors-Bibliothek mitgegeben (Erstverbindung
+  und deren sekündliche Reconnect-Versuche), (2) `processWifiSteerRequests()` prüft nach dem ersten
+  Connect und nach dem Speichern einer BSSID, ob `WiFi.BSSID()` dem Lock entspricht, und trennt
+  sonst die Verbindung, sodass `beginWifiConnect()` mit Lock neu verbindet, (3) `/reconnect`
+  läuft über denselben Pfad. Fallback auf beliebigen AP nach 45 s bzw. 3× AUTH_FAIL. **Hinweis zu Fritz-BSSIDs:** BSSIDs,
   die sich nur im ersten Oktett unterscheiden (z. B. `F0:…` vs. `F6:…` bei identischen
   restlichen 5 Oktetten), gehören zum *selben* Fritz-Gerät (unterschiedliche Bänder/SSIDs) —
-  nicht zu Box vs. Repeater. Lösungsvorschlag siehe §16.
+  nicht zu Box vs. Repeater. Die richtige BSSID zeigt die Fritz!Box unter Heimnetz → Mesh
+  (2,4-GHz-Funkeinheit des Repeaters).
+- **Einschränkung des Fallbacks:** Der 45-s-Fallback greift nur, solange *keine* Verbindung
+  besteht. Ist der gesperrte AP gerade noch assoziierbar, aber unbrauchbar schwach (beobachtet:
+  −91 dBm, kein Datenverkehr, Status trotzdem `WL_CONNECTED`), bleibt das Gateway dort. Den Lock
+  nur auf einen AP setzen, der am Aufstellort sicher stark empfangen wird.
+- **Ausfall nach OTA am 03.12.2026 (behoben, Lehre):** Ein erster Ansatz setzte in `before()`
+  `WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN)` (stärksten AP wählen). Danach kam das Gateway nicht
+  mehr ins WLAN und musste per USB neu geflasht werden. Grund: Die MySensors-Bibliothek ruft bei
+  fehlender Verbindung etwa **jede Sekunde** auf Core 1 selbst `WiFi.begin()` auf
+  (`gatewayTransportAvailable()` → `gatewayTransportInit()`); ein Vollscan dauert länger, wird
+  ständig neu gestartet und endet nie. Deshalb: Fast-Scan beibehalten, AP-Wahl über den
+  `MY_WIFI_BSSID`-Hook, und **WLAN-Änderungen, die den Verbindungsaufbau betreffen, vor einem OTA
+  an einem per USB angeschlossenen Board testen** — scheitert der Connect, ist kein OTA mehr möglich.
+- **WPA2/WPA3-Mixed vs. WPA2-only (Beobachtung 12/2026):** Am AP `F0:B0:14:4C:44:3B`
+  (WPA2/WPA3-Mixed, Kanal 6, vermutlich fritzi-oben) scheiterte die Anmeldung reproduzierbar mit
+  AUTH_FAIL (202) → Task-WDT-Reboot ca. alle 10 s, selbst bei −48 dBm (Test am USB-Hub, Strom
+  daher nicht ganz ausgeschlossen). Am WPA2-only-Repeater fritzi-unten (`7C:FF:4D:FF:E2:4A`,
+  Kanal 1) verbindet das Gateway stabil mit −40 bis −44 dBm. Vermutung (nicht bewiesen): Im
+  Mixed-Modus wählt der ESP32 WPA3-SAE, dessen Handshake rechenintensiv ist und durch das
+  sekündliche `WiFi.begin()` der MySensors-Bibliothek abgebrochen wird. Andere ESP32-Geräte im
+  Netz (z. B. Shelly) sind davon nicht zwangsläufig betroffen. **Empfehlung:** Gateway per
+  BSSID-Lock an einen WPA2-only-AP binden; andere APs können WPA2/WPA3 behalten.
 - **Reset-Reason-Tabelle korrigiert (2.4.1):** `reset_reasons_esp32[]` enthielt
   ROM-`rtc_get_reset_reason()`-Texte, wurde aber mit `esp_reset_reason()` indiziert → falsche
   Klartexte (Code 6 als „SLC module“ statt Task-WDT). Tabelle auf `esp_reset_reason_t` umgestellt.
@@ -415,12 +450,10 @@ Manuelle Backtrace-Dekodierung:
 1. `credentials.h`-Pfad vereinheitlichen (z. B. über Build-Flags/Include-Pfad), um Portabilität zu erhöhen.
 2. Optional: Web-UI und Asset-Quellen (`data/static` vs. PROGMEM-Headers) mit einem klaren Build-Generierungsprozess dokumentieren.
 3. Optional: Kleine Tests/Checks für ARC-Reporting, Bootlog-Rotation und Heap-Alarm ergänzen.
-4. **BSSID-Lock auf den Erstverbindungsaufbau ausweiten (Addon, zur Entscheidung):** Den
-   BSSID-Lock bereits beim ersten Connect anwenden (z. B. in `before()` per `WiFi.config()`
-   oder durch einen gesteuerten Reconnect direkt nach dem MySensors-Connect, falls die aktuell
-   verbundene BSSID vom Lock abweicht) und den `/reconnect`-Endpunkt von `WiFi.reconnect()` auf
-   `beginWifiConnect()` umstellen, damit der Lock auch dort greift. Damit würde gezieltes
-   AP-Steering (z. B. auf einen Repeater) zuverlässig funktionieren. **Aktuell nicht nötig**,
-   da das Gateway direkt an der Fritz!Box hängt (Hintergrund siehe §14.1, „BSSID-Lock greift
-   nicht beim Erstverbindungsaufbau“).
+4. ~~BSSID-Lock auf den Erstverbindungsaufbau ausweiten~~ — **umgesetzt** (gesteuerter
+   Reconnect nach dem MySensors-Connect, `MY_WIFI_BSSID`-Hook, `/reconnect` über
+   `beginWifiConnect()`; siehe §7 und §14.1).
+5. **Offen:** Das sekündliche `WiFi.begin()` der MySensors-Bibliothek als konkurrierenden
+   Reconnect-Pfad ganz abschalten (z. B. indem die Bibliothek eine leere SSID erhält und nur noch
+   `loop_Wifi()` verbindet). Würde die Vermutung zum WPA3-AUTH_FAIL testbar machen (§14.1).
 
