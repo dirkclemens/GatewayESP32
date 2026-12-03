@@ -14,6 +14,7 @@
 // #include "svg_gz.h"
 
 #include <ArduinoOTA.h>
+#include <ArduinoJson.h>
 #include <AsyncTCP.h>
 #include <ESPAsyncWebServer.h>
 #include <cstring>
@@ -22,14 +23,12 @@
 
 AsyncWebServer server(80);
 AsyncEventSource events("/events");
-static const char *NODE_NAMES_FILE = "/node_names.txt";
-static const uint8_t NODE_NAME_SLOTS = 32;
-struct NodeNameEntry {
-	uint8_t id;
-	String name;
+static const char *NODES_TEMPLATE_FILE = "/nodes.json";
+struct NodeMetaEntry {
+	char name[32];
 	bool used;
 };
-static NodeNameEntry nodeNames[NODE_NAME_SLOTS];
+static NodeMetaEntry nodeMeta[256];
 static uint32_t gBootCount = 0;
 static uint32_t gLastBootEpoch = 0;
 static uint8_t gResetReasonCode = 0;
@@ -48,6 +47,8 @@ struct SensorStateEntry {
 	char value[48];
 	char time[24];
 	char type[24];
+	char label[32];
+	bool fromTemplate;
 	bool used;
 };
 static SensorStateEntry sensorStates[SENSOR_STATE_SLOTS];
@@ -57,6 +58,10 @@ struct PresentedSensorEntry {
 	bool used;
 };
 static PresentedSensorEntry presentedSensors[SENSOR_STATE_SLOTS];
+static uint16_t gTemplateSensorsLoaded = 0;
+static uint16_t gTemplateSensorsMarked = 0;
+
+void registerPresentedSensor(uint8_t nodeId, uint8_t sensorId);
 
 static bool typeEquals(const char *msgType, const char *expected)
 {
@@ -235,24 +240,24 @@ static const char *guessContentType(const String &path)
 	return "application/octet-stream";
 }
 
-static int findNodeNameIndexById(int id)
+static void clearNodeMeta()
 {
-	for (uint8_t i = 0; i < NODE_NAME_SLOTS; i++) {
-		if (nodeNames[i].used && nodeNames[i].id == static_cast<uint8_t>(id)) {
-			return i;
-		}
+	for (uint16_t i = 0; i <= 255; i++) {
+		nodeMeta[i].name[0] = '\0';
+		nodeMeta[i].used = false;
 	}
-	return -1;
 }
 
-static int findFreeNodeNameSlot()
+static void setNodeNameMeta(uint8_t nodeId, const char *name)
 {
-	for (uint8_t i = 0; i < NODE_NAME_SLOTS; i++) {
-		if (!nodeNames[i].used) {
-			return i;
-		}
+	if (!name || !name[0]) {
+		nodeMeta[nodeId].name[0] = '\0';
+		nodeMeta[nodeId].used = false;
+		return;
 	}
-	return -1;
+	strncpy(nodeMeta[nodeId].name, name, sizeof(nodeMeta[nodeId].name) - 1);
+	nodeMeta[nodeId].name[sizeof(nodeMeta[nodeId].name) - 1] = '\0';
+	nodeMeta[nodeId].used = true;
 }
 
 static bool isDebugEventSection(const char *section)
@@ -319,6 +324,228 @@ static int findFreeSensorStateSlot()
 	return -1;
 }
 
+static bool mergeTemplateSensor(uint8_t nodeId, uint8_t sensorId, const char *msgType, const char *label)
+{
+	int idx = findSensorStateIndex(nodeId, sensorId);
+	if (idx < 0) {
+		idx = findFreeSensorStateSlot();
+		if (idx < 0) {
+			return false;
+		}
+		sensorStates[idx].used = true;
+		sensorStates[idx].nodeId = nodeId;
+		sensorStates[idx].sensorId = sensorId;
+		sensorStates[idx].value[0] = '\0';
+		sensorStates[idx].time[0] = '\0';
+		sensorStates[idx].type[0] = '\0';
+		sensorStates[idx].label[0] = '\0';
+		sensorStates[idx].fromTemplate = true;
+		gTemplateSensorsLoaded++;
+	}
+
+	if (msgType && msgType[0] && sensorStates[idx].type[0] == '\0') {
+		strncpy(sensorStates[idx].type, msgType, sizeof(sensorStates[idx].type) - 1);
+		sensorStates[idx].type[sizeof(sensorStates[idx].type) - 1] = '\0';
+	}
+
+	if (label && label[0]) {
+		strncpy(sensorStates[idx].label, label, sizeof(sensorStates[idx].label) - 1);
+		sensorStates[idx].label[sizeof(sensorStates[idx].label) - 1] = '\0';
+	}
+
+	sensorStates[idx].fromTemplate = true;
+	registerPresentedSensor(nodeId, sensorId);
+	gTemplateSensorsMarked++;
+	return true;
+}
+
+static bool parseUInt8Key(const char *key, uint8_t &out)
+{
+	if (!key || !key[0]) {
+		return false;
+	}
+	char *end = nullptr;
+	long v = strtol(key, &end, 10);
+	if (end == key || *end != '\0' || v < 0 || v > 255) {
+		return false;
+	}
+	out = static_cast<uint8_t>(v);
+	return true;
+}
+
+static bool getNodeSensorsObject(JsonObject nodeObj, JsonObject &outSensors)
+{
+	if (nodeObj["sensors"].is<JsonObject>()) {
+		outSensors = nodeObj["sensors"].as<JsonObject>();
+		return true;
+	}
+	outSensors = nodeObj;
+	return true;
+}
+
+static bool validateNodesTemplateDocument(JsonObject root, String &error)
+{
+	for (JsonPair kvNode : root) {
+		uint8_t nodeId = 0;
+		if (!parseUInt8Key(kvNode.key().c_str(), nodeId)) {
+			error = "invalid node key (expected 0..255): ";
+			error += kvNode.key().c_str();
+			return false;
+		}
+		if (!kvNode.value().is<JsonObject>()) {
+			error = "node entry must be an object: ";
+			error += kvNode.key().c_str();
+			return false;
+		}
+
+		JsonObject nodeObj = kvNode.value().as<JsonObject>();
+		if (nodeObj.containsKey("name") && !nodeObj["name"].is<const char *>()) {
+			error = "node.name must be a string for node ";
+			error += kvNode.key().c_str();
+			return false;
+		}
+
+		JsonObject sensorsObj;
+		if (!getNodeSensorsObject(nodeObj, sensorsObj)) {
+			error = "node.sensors must be an object for node ";
+			error += kvNode.key().c_str();
+			return false;
+		}
+
+		for (JsonPair kvSensor : sensorsObj) {
+			if (strcmp(kvSensor.key().c_str(), "name") == 0 || strcmp(kvSensor.key().c_str(), "sensors") == 0) {
+				continue;
+			}
+			uint8_t sensorId = 0;
+			if (!parseUInt8Key(kvSensor.key().c_str(), sensorId)) {
+				error = "invalid sensor key (expected 0..255): ";
+				error += kvNode.key().c_str();
+				error += "/";
+				error += kvSensor.key().c_str();
+				return false;
+			}
+			if (!kvSensor.value().is<JsonObject>()) {
+				error = "sensor entry must be an object: ";
+				error += kvNode.key().c_str();
+				error += "/";
+				error += kvSensor.key().c_str();
+				return false;
+			}
+
+			JsonObject meta = kvSensor.value().as<JsonObject>();
+			if (meta.containsKey("type") && !meta["type"].is<const char *>()) {
+				error = "sensor.type must be a string: ";
+				error += kvNode.key().c_str();
+				error += "/";
+				error += kvSensor.key().c_str();
+				return false;
+			}
+			if (meta.containsKey("label") && !meta["label"].is<const char *>()) {
+				error = "sensor.label must be a string: ";
+				error += kvNode.key().c_str();
+				error += "/";
+				error += kvSensor.key().c_str();
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+static void clearTemplateSensorFlags()
+{
+	for (uint16_t i = 0; i < SENSOR_STATE_SLOTS; i++) {
+		if (sensorStates[i].used) {
+			sensorStates[i].fromTemplate = false;
+			sensorStates[i].label[0] = '\0';
+		}
+	}
+}
+
+static bool applyNodesTemplateDocument(JsonObject root)
+{
+	clearTemplateSensorFlags();
+	clearNodeMeta();
+
+	for (JsonPair kvNode : root) {
+		uint8_t nodeId = 0;
+		if (!parseUInt8Key(kvNode.key().c_str(), nodeId) || !kvNode.value().is<JsonObject>()) {
+			continue;
+		}
+
+		JsonObject nodeObj = kvNode.value().as<JsonObject>();
+		const char *nodeName = nodeObj["name"] | "";
+		setNodeNameMeta(nodeId, nodeName);
+
+		JsonObject sensorsObj;
+		(void)getNodeSensorsObject(nodeObj, sensorsObj);
+		for (JsonPair kvSensor : sensorsObj) {
+			if (strcmp(kvSensor.key().c_str(), "name") == 0 || strcmp(kvSensor.key().c_str(), "sensors") == 0) {
+				continue;
+			}
+			uint8_t sensorId = 0;
+			if (!parseUInt8Key(kvSensor.key().c_str(), sensorId) || !kvSensor.value().is<JsonObject>()) {
+				continue;
+			}
+			JsonObject meta = kvSensor.value().as<JsonObject>();
+			const char *type = meta["type"] | "";
+			const char *label = meta["label"] | "";
+			(void)mergeTemplateSensor(nodeId, sensorId, type, label);
+		}
+	}
+	return true;
+}
+
+static bool loadNodesTemplateFromFs()
+{
+	gTemplateSensorsLoaded = 0;
+	gTemplateSensorsMarked = 0;
+
+	if (!gatewayFsBegin()) {
+		dbgprintln(ico_error, "nodes template load failed: filesystem unavailable");
+		return false;
+	}
+	if (!GATEWAY_FS.exists(NODES_TEMPLATE_FILE)) {
+		dbgprintln(ico_warning, "nodes template not found: /nodes.json");
+		clearTemplateSensorFlags();
+		clearNodeMeta();
+		return false;
+	}
+
+	File file = GATEWAY_FS.open(NODES_TEMPLATE_FILE, "r");
+	if (!file || file.isDirectory()) {
+		dbgprintln(ico_error, "nodes template open failed: /nodes.json");
+		return false;
+	}
+
+	JsonDocument doc;
+	DeserializationError err = deserializeJson(doc, file);
+	file.close();
+	if (err || !doc.is<JsonObject>()) {
+		dbgprintf(ico_error, "nodes template parse failed: %s", err ? err.c_str() : "root is not object");
+		clearTemplateSensorFlags();
+		clearNodeMeta();
+		return false;
+	}
+
+	String validationError;
+	JsonObject root = doc.as<JsonObject>();
+	if (!validateNodesTemplateDocument(root, validationError)) {
+		dbgprintf(ico_error, "nodes template validation failed: %s", validationError.c_str());
+		clearTemplateSensorFlags();
+		clearNodeMeta();
+		return false;
+	}
+
+	(void)applyNodesTemplateDocument(root);
+
+	dbgprintf(ico_info,
+			  "nodes template loaded: marked=%u, created=%u",
+			  static_cast<unsigned>(gTemplateSensorsMarked),
+			  static_cast<unsigned>(gTemplateSensorsLoaded));
+	return true;
+}
+
 static void appendJsonEscapedToStream(AsyncResponseStream *resp, const char *text)
 {
 	if (!resp || !text) {
@@ -375,7 +602,9 @@ static void sendSensorStateJson(AsyncWebServerRequest *request)
 			appendJsonEscapedToStream(resp, sensorStates[i].time);
 			resp->print("\",\"type\":\"");
 			appendJsonEscapedToStream(resp, sensorStates[i].type);
-			resp->print("\"}");
+			resp->print("\",\"label\":\"");
+			appendJsonEscapedToStream(resp, sensorStates[i].label);
+			resp->printf("\",\"template\":%u}", sensorStates[i].fromTemplate ? 1U : 0U);
 		}
 		resp->print("}");
 	}
@@ -422,99 +651,76 @@ static void appendFsListing(AsyncResponseStream *resp, bool asJson, size_t maxEn
 	}
 }
 
-static void loadNodeNames()
+static String nodeNamesAsJson()
 {
-	for (uint16_t i = 0; i < NODE_NAME_SLOTS; i++) {
-		nodeNames[i].id = 0;
-		nodeNames[i].name = "";
-		nodeNames[i].used = false;
-	}
-	if (!gatewayFsBegin()) {
-		dbgprintln(ico_error, "could not open filesystem for node name loading");
-		return;
-	}
-	if (!GATEWAY_FS.exists(NODE_NAMES_FILE)) {
-		return;
-	}
-	File file = GATEWAY_FS.open(NODE_NAMES_FILE, "r");
-	if (!file) {
-		dbgprintln(ico_error, "could not open node_names.txt");
-		return;
-	}
-	while (file.available()) {
-		String line = file.readStringUntil('\n');
-		line.trim();
-		if (!line.length()) {
+	JsonDocument doc;
+	JsonObject obj = doc.to<JsonObject>();
+	char key[4];
+	for (uint16_t i = 0; i <= 255; i++) {
+		if (!nodeMeta[i].used || !nodeMeta[i].name[0]) {
 			continue;
 		}
-		int sep = line.indexOf('=');
-		if (sep <= 0) {
-			continue;
-		}
-		String idPart = trimCopy(line.substring(0, sep));
-		String namePart = trimCopy(line.substring(sep + 1));
-		int id = idPart.toInt();
-		if (id >= 0 && id <= 255 && namePart.length()) {
-			if (namePart.length() > 31) {
-				namePart = namePart.substring(0, 31);
-			}
-			int slot = findNodeNameIndexById(id);
-			if (slot < 0) {
-				slot = findFreeNodeNameSlot();
-			}
-			if (slot >= 0) {
-				nodeNames[slot].id = static_cast<uint8_t>(id);
-				nodeNames[slot].name = namePart;
-				nodeNames[slot].used = true;
-			}
-		}
+		snprintf(key, sizeof(key), "%u", static_cast<unsigned>(i));
+		obj[key] = nodeMeta[i].name;
 	}
-	file.close();
+	String out;
+	serializeJson(doc, out);
+	return out;
 }
 
-static bool saveNodeNames()
+static bool loadNodesTemplateText(String &out, String &error)
 {
+	out = "";
+	error = "";
 	if (!gatewayFsBegin()) {
-		dbgprintln(ico_error, "could not open filesystem for node name saving");
+		error = "filesystem unavailable";
 		return false;
 	}
-	File file = GATEWAY_FS.open(NODE_NAMES_FILE, "w");
-	if (!file) {
-		dbgprintln(ico_error, "could not write node_names.txt");
+	if (!GATEWAY_FS.exists(NODES_TEMPLATE_FILE)) {
+		error = "nodes.json not found";
 		return false;
 	}
-	for (uint16_t i = 0; i < NODE_NAME_SLOTS; i++) {
-		if (nodeNames[i].used && nodeNames[i].name.length()) {
-			file.printf("%u=%s\n", nodeNames[i].id, nodeNames[i].name.c_str());
-		}
+	File file = GATEWAY_FS.open(NODES_TEMPLATE_FILE, "r");
+	if (!file || file.isDirectory()) {
+		error = "could not open nodes.json";
+		return false;
 	}
+	out = file.readString();
 	file.close();
 	return true;
 }
 
-static String nodeNamesAsJson()
+static bool saveNodesTemplateText(const String &jsonText, String &error)
 {
-	String out = "{";
-	bool first = true;
-	for (uint16_t i = 0; i < NODE_NAME_SLOTS; i++) {
-		if (!nodeNames[i].used || !nodeNames[i].name.length()) {
-			continue;
-		}
-		if (!first) {
-			out += ",";
-		}
-		first = false;
-		out += "\"";
-		out += nodeNames[i].id;
-		out += "\":\"";
-		String name = nodeNames[i].name;
-		name.replace("\\", "\\\\");
-		name.replace("\"", "\\\"");
-		out += name;
-		out += "\"";
+	error = "";
+	if (!gatewayFsBegin()) {
+		error = "filesystem unavailable";
+		return false;
 	}
-	out += "}";
-	return out;
+
+	JsonDocument doc;
+	DeserializationError err = deserializeJson(doc, jsonText);
+	if (err || !doc.is<JsonObject>()) {
+		error = String("json parse failed: ") + (err ? err.c_str() : "root is not object");
+		return false;
+	}
+
+	String validationError;
+	JsonObject root = doc.as<JsonObject>();
+	if (!validateNodesTemplateDocument(root, validationError)) {
+		error = validationError;
+		return false;
+	}
+
+	File file = GATEWAY_FS.open(NODES_TEMPLATE_FILE, "w");
+	if (!file || file.isDirectory()) {
+		error = "could not write nodes.json";
+		return false;
+	}
+	serializeJsonPretty(doc, file);
+	file.print('\n');
+	file.close();
+	return true;
 }
 
 /*
@@ -600,18 +806,28 @@ bool updateSensorStateCache(uint8_t nodeId,
 		if (idx < 0) {
 			return false;
 		}
+		sensorStates[idx].label[0] = '\0';
 	}
+	const bool wasFromTemplate = sensorStates[idx].fromTemplate;
 
 	registerPresentedSensor(nodeId, sensorId);
 	sensorStates[idx].used = true;
 	sensorStates[idx].nodeId = nodeId;
 	sensorStates[idx].sensorId = sensorId;
+	sensorStates[idx].fromTemplate = wasFromTemplate;
 	strncpy(sensorStates[idx].value, payload ? payload : "", sizeof(sensorStates[idx].value) - 1);
 	sensorStates[idx].value[sizeof(sensorStates[idx].value) - 1] = '\0';
 	strncpy(sensorStates[idx].time, timestamp ? timestamp : "", sizeof(sensorStates[idx].time) - 1);
 	sensorStates[idx].time[sizeof(sensorStates[idx].time) - 1] = '\0';
 	strncpy(sensorStates[idx].type, msgType ? msgType : "", sizeof(sensorStates[idx].type) - 1);
 	sensorStates[idx].type[sizeof(sensorStates[idx].type) - 1] = '\0';
+	if (!sensorStates[idx].fromTemplate) {
+		dbgprintf(ico_warning,
+				  "sensor learned outside template: node=%u child=%u type=%s",
+				  static_cast<unsigned>(nodeId),
+				  static_cast<unsigned>(sensorId),
+				  sensorStates[idx].type);
+	}
 	return true;
 }
 
@@ -656,9 +872,8 @@ void updateHealthSnapshot(uint32_t bootCount,
 
 const char *getNodeNameById(uint8_t nodeId)
 {
-	int idx = findNodeNameIndexById(nodeId);
-	if (idx >= 0) {
-		return nodeNames[idx].name.c_str();
+	if (nodeMeta[nodeId].used && nodeMeta[nodeId].name[0]) {
+		return nodeMeta[nodeId].name;
 	}
 	return "";
 }
@@ -805,6 +1020,33 @@ String processor(const String& var)
 	return String();
 }
 
+// Shared by the GET and POST /api/web-settings handlers so both always report the
+// identical field set. withOk adds the "ok":true flag the POST response carries.
+static void buildWebSettingsJson(char *out, size_t outSize, bool withOk)
+{
+	snprintf(out, outSize,
+			 "{%s\"debugCompiled\":%s,\"debugEnabled\":%s,\"liveUiEnabled\":%s,\"telnetEnabled\":%s,"
+			 "\"otaEnabled\":%s,\"otaWindowSec\":%lu,\"intervalSec\":%lu,"
+			 "\"wifiBssidLocked\":%s,\"wifiBssid\":\"%s\",\"bootlogMax\":%lu,"
+			 "\"wifiAuthFailBackoffSec\":%lu,\"wifiAuthFailBackoffThreshold\":%lu,"
+			 "\"wifiTxPowerQdBm\":%d,\"wifiTxPowerActualQdBm\":%d}",
+			 withOk ? "\"ok\":true," : "",
+			 isWebDebugCompiled() ? "true" : "false",
+			 isWebDebugEnabled() ? "true" : "false",
+			 isWebLiveUiEnabled() ? "true" : "false",
+			 isTelnetRuntimeEnabled() ? "true" : "false",
+			 isOtaRuntimeEnabled() ? "true" : "false",
+			 static_cast<unsigned long>(getOtaWindowRemainingSec()),
+			 static_cast<unsigned long>(getUiUpdateIntervalMs() / 1000UL),
+			 isWifiRepeaterBssidLocked() ? "true" : "false",
+			 getWifiRepeaterBssid(),
+			 static_cast<unsigned long>(getBootLogMaxEntries()),
+			 static_cast<unsigned long>(getWifiAuthFailBackoffMs() / 1000UL),
+			 static_cast<unsigned long>(getWifiAuthFailBackoffThreshold()),
+			 static_cast<int>(getWifiTxPowerQdBm()),
+			 static_cast<int>(getWifiTxPowerActualQdBm()));
+}
+
 /*
  *
  */
@@ -812,7 +1054,7 @@ void setup_WebServer()
 {
 	// boolean fsOK = 
 	gatewayFsBegin();// Filesystem mounten
-	loadNodeNames();
+	(void)loadNodesTemplateFromFs();
 
 	events.onConnect([](AsyncEventSourceClient *client) {
 		client->send("connected !", NULL, millis(), 1000);
@@ -855,8 +1097,66 @@ void setup_WebServer()
 		request->send(200, "application/json", nodeNamesAsJson());
 	});
 
+	server.on("/api/nodes-template", HTTP_GET, [](AsyncWebServerRequest *request){
+		String text;
+		String error;
+		if (!loadNodesTemplateText(text, error)) {
+			char json[192] = {'\0'};
+			snprintf(json, sizeof(json), "{\"ok\":false,\"error\":\"%s\"}", error.c_str());
+			request->send(404, "application/json", json);
+			return;
+		}
+		request->send(200, "application/json", text);
+	});
+
 	server.on("/api/sensor-state", HTTP_GET, [](AsyncWebServerRequest *request){
 		sendSensorStateJson(request);
+	});
+
+	server.on("/api/nodes-template-reload", HTTP_POST, [](AsyncWebServerRequest *request){
+		const bool ok = loadNodesTemplateFromFs();
+		char json[160] = {'\0'};
+		snprintf(json,
+				 sizeof(json),
+				 "{\"ok\":%s,\"created\":%u,\"marked\":%u}",
+				 ok ? "true" : "false",
+				 static_cast<unsigned>(gTemplateSensorsLoaded),
+				 static_cast<unsigned>(gTemplateSensorsMarked));
+		request->send(ok ? 200 : 500, "application/json", json);
+	});
+
+	server.on("/api/nodes-template-save", HTTP_POST, [](AsyncWebServerRequest *request){
+		if (!request->hasParam("json", true)) {
+			request->send(400, "application/json", "{\"ok\":false,\"error\":\"missing json\"}");
+			return;
+		}
+		const String jsonText = request->getParam("json", true)->value();
+		String error;
+		if (!saveNodesTemplateText(jsonText, error)) {
+			String escaped = error;
+			escaped.replace("\\", "\\\\");
+			escaped.replace("\"", "\\\"");
+			request->send(400, "application/json", String("{\"ok\":false,\"error\":\"") + escaped + "\"}");
+			return;
+		}
+		const bool ok = loadNodesTemplateFromFs();
+		char json[196] = {'\0'};
+		snprintf(json,
+				 sizeof(json),
+				 "{\"ok\":%s,\"reloaded\":%s,\"created\":%u,\"marked\":%u}",
+				 "true",
+				 ok ? "true" : "false",
+				 static_cast<unsigned>(gTemplateSensorsLoaded),
+				 static_cast<unsigned>(gTemplateSensorsMarked));
+		request->send(ok ? 200 : 500, "application/json", json);
+	});
+
+	server.on("/nodes.json", HTTP_GET, [](AsyncWebServerRequest *request){
+		if (!gatewayFsBegin() || !GATEWAY_FS.exists(NODES_TEMPLATE_FILE)) {
+			request->send(404, "application/json", "{\"ok\":false,\"error\":\"nodes.json not found\"}");
+			return;
+		}
+		request->send(GATEWAY_FS, NODES_TEMPLATE_FILE, "application/json", false);
 	});
 
 	server.on("/api/sensor-toggle", HTTP_POST, [](AsyncWebServerRequest *request){
@@ -931,7 +1231,19 @@ void setup_WebServer()
 			return;
 		}
 
-		if (!sendInternalNodeCommand(static_cast<uint8_t>(node), internalType)) {
+		dbgprintf(ico_info,
+				  "api node-command: node=%d sensor=255 cmd=3 type=%d",
+				  node,
+				  type);
+
+		const bool sent = sendInternalNodeCommand(static_cast<uint8_t>(node), internalType);
+		dbgprintf(ico_info,
+				  "api node-command send result: node=%d type=%d sent=%u",
+				  node,
+				  type,
+				  sent ? 1U : 0U);
+
+		if (!sent) {
 			request->send(502, "application/json", "{\"ok\":false,\"error\":\"send failed\"}");
 			return;
 		}
@@ -944,70 +1256,9 @@ void setup_WebServer()
 		request->send(200, "application/json", json);
 	});
 
-	server.on("/api/node-name", HTTP_POST, [](AsyncWebServerRequest *request){
-		if (!request->hasParam("id", true) || !request->hasParam("name", true)) {
-			request->send(400, "application/json", "{\"ok\":false,\"error\":\"missing id or name\"}");
-			return;
-		}
-
-		int id = request->getParam("id", true)->value().toInt();
-		String name = trimCopy(request->getParam("name", true)->value());
-
-		if (id < 0 || id > 255) {
-			request->send(400, "application/json", "{\"ok\":false,\"error\":\"id out of range (0-255)\"}");
-			return;
-		}
-		if (name.length() > 31) {
-			name = name.substring(0, 31);
-		}
-
-		const int existing = findNodeNameIndexById(id);
-		if (!name.length()) {
-			if (existing >= 0) {
-				nodeNames[existing].used = false;
-				nodeNames[existing].name = "";
-				nodeNames[existing].id = 0;
-			}
-		} else if (existing >= 0) {
-			nodeNames[existing].name = name;
-		} else {
-			const int freeSlot = findFreeNodeNameSlot();
-			if (freeSlot < 0) {
-				request->send(400, "application/json", "{\"ok\":false,\"error\":\"node name slots full (max 32)\"}");
-				return;
-			}
-			nodeNames[freeSlot].id = static_cast<uint8_t>(id);
-			nodeNames[freeSlot].name = name;
-			nodeNames[freeSlot].used = true;
-		}
-
-		bool ok = saveNodeNames();
-		request->send(ok ? 200 : 500, "application/json", ok ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"save failed\"}");
-	});
-
 	server.on("/api/web-settings", HTTP_GET, [](AsyncWebServerRequest *request){
-		const unsigned long intervalSec = static_cast<unsigned long>(getUiUpdateIntervalMs() / 1000UL);
-		const unsigned long otaWindowSec = static_cast<unsigned long>(getOtaWindowRemainingSec());
-		const unsigned long bootlogMax = static_cast<unsigned long>(getBootLogMaxEntries());
-		const unsigned long authFailBackoffSec = static_cast<unsigned long>(getWifiAuthFailBackoffMs() / 1000UL);
-		const unsigned long authFailBackoffThreshold = static_cast<unsigned long>(getWifiAuthFailBackoffThreshold());
-		char json[576] = {'\0'};
-		snprintf(json, sizeof(json),
-				 "{\"debugCompiled\":%s,\"debugEnabled\":%s,\"liveUiEnabled\":%s,\"telnetEnabled\":%s,"
-				 "\"otaEnabled\":%s,\"otaWindowSec\":%lu,\"intervalSec\":%lu,"
-				 "\"wifiBssidLocked\":%s,\"wifiBssid\":\"%s\",\"bootlogMax\":%lu,\"wifiAuthFailBackoffSec\":%lu,\"wifiAuthFailBackoffThreshold\":%lu}",
-				 isWebDebugCompiled() ? "true" : "false",
-				 isWebDebugEnabled() ? "true" : "false",
-				 isWebLiveUiEnabled() ? "true" : "false",
-				 isTelnetRuntimeEnabled() ? "true" : "false",
-				 isOtaRuntimeEnabled() ? "true" : "false",
-				 otaWindowSec,
-				 intervalSec,
-				 isWifiRepeaterBssidLocked() ? "true" : "false",
-				 getWifiRepeaterBssid(),
-				 bootlogMax,
-				 authFailBackoffSec,
-				 authFailBackoffThreshold);
+		char json[704] = {'\0'};
+		buildWebSettingsJson(json, sizeof(json), false);
 		request->send(200, "application/json", json);
 	});
 
@@ -1070,28 +1321,16 @@ void setup_WebServer()
 				return;
 			}
 		}
-		const unsigned long intervalSec = static_cast<unsigned long>(getUiUpdateIntervalMs() / 1000UL);
-		const unsigned long otaWindowSec = static_cast<unsigned long>(getOtaWindowRemainingSec());
-		const unsigned long bootlogMax = static_cast<unsigned long>(getBootLogMaxEntries());
-		const unsigned long authFailBackoffSec = static_cast<unsigned long>(getWifiAuthFailBackoffMs() / 1000UL);
-		const unsigned long authFailBackoffThreshold = static_cast<unsigned long>(getWifiAuthFailBackoffThreshold());
-		char json[608] = {'\0'};
-		snprintf(json, sizeof(json),
-				 "{\"ok\":true,\"debugCompiled\":%s,\"debugEnabled\":%s,\"liveUiEnabled\":%s,\"telnetEnabled\":%s,"
-				 "\"otaEnabled\":%s,\"otaWindowSec\":%lu,\"intervalSec\":%lu,"
-				 "\"wifiBssidLocked\":%s,\"wifiBssid\":\"%s\",\"bootlogMax\":%lu,\"wifiAuthFailBackoffSec\":%lu,\"wifiAuthFailBackoffThreshold\":%lu}",
-				 isWebDebugCompiled() ? "true" : "false",
-				 isWebDebugEnabled() ? "true" : "false",
-				 isWebLiveUiEnabled() ? "true" : "false",
-				 isTelnetRuntimeEnabled() ? "true" : "false",
-				 isOtaRuntimeEnabled() ? "true" : "false",
-				 otaWindowSec,
-				 intervalSec,
-				 isWifiRepeaterBssidLocked() ? "true" : "false",
-				 getWifiRepeaterBssid(),
-				 bootlogMax,
-				 authFailBackoffSec,
-				 authFailBackoffThreshold);
+		if (request->hasParam("wifiTxPowerQdBm", true)) {
+			const String v = trimCopy(request->getParam("wifiTxPowerQdBm", true)->value());
+			const long qdbm = v.toInt();
+			if (!setWifiTxPowerQdBm(static_cast<int32_t>(qdbm))) {
+				request->send(400, "application/json", "{\"ok\":false,\"error\":\"invalid wifiTxPowerQdBm, allowed -4,8,20,28,34,44,52,60,68,74,76,78\"}");
+				return;
+			}
+		}
+		char json[704] = {'\0'};
+		buildWebSettingsJson(json, sizeof(json), true);
 		request->send(200, "application/json", json);
 	});
 
@@ -1115,6 +1354,22 @@ void setup_WebServer()
 		}
 		dbgprintln(ico_info, "reading from bootlog.txt - done.");
 		request->send(resp);
+	});
+
+	server.on("/api/last-state", HTTP_GET, [](AsyncWebServerRequest *request) {
+		if (!gatewayFsBegin() || !GATEWAY_FS.exists("/last_state.json")) {
+			request->send(404, "application/json", "{\"error\":\"no snapshot yet\"}");
+			return;
+		}
+		request->send(GATEWAY_FS, "/last_state.json", "application/json");
+	});
+
+	server.on("/api/coredump", HTTP_GET, [](AsyncWebServerRequest *request) {
+		if (!gatewayFsBegin() || !GATEWAY_FS.exists("/coredump_info.txt")) {
+			request->send(404, "text/plain", "no core dump info");
+			return;
+		}
+		request->send(GATEWAY_FS, "/coredump_info.txt", "text/plain");
 	});
 
 	server.on("/fs", HTTP_GET, [](AsyncWebServerRequest *request){
@@ -1241,6 +1496,48 @@ void setup_WebServer()
     	response->addHeader("Connection", "close");
     	request->send(response);
 	});
+
+#ifdef OTA
+	server.on("/update", HTTP_POST,
+		[](AsyncWebServerRequest *request) {
+			if (!isOtaRuntimeEnabled()) {
+				request->send(403, "application/json", "{\"ok\":false,\"error\":\"OTA not enabled\"}");
+				return;
+			}
+			const bool ok = !Update.hasError();
+			char json[48];
+			snprintf(json, sizeof(json), "{\"ok\":%s}", ok ? "true" : "false");
+			AsyncWebServerResponse *resp = request->beginResponse(ok ? 200 : 500, "application/json", json);
+			resp->addHeader("Connection", "close");
+			request->send(resp);
+			if (ok) {
+				shouldReboot = true;
+			}
+		},
+		[](AsyncWebServerRequest *request, const String &filename, size_t index, uint8_t *data, size_t len, bool final) {
+			if (!isOtaRuntimeEnabled()) { return; }
+			if (index == 0) {
+				dbgprintf(ico_info, "[OTA-HTTP] upload start: %s", filename.c_str());
+				GATEWAY_FS.end();
+				if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) {
+					dbgprintf(ico_error, "[OTA-HTTP] begin failed: %s", Update.errorString());
+				}
+			}
+			if (Update.isRunning()) {
+				if (Update.write(data, len) != len) {
+					dbgprintf(ico_error, "[OTA-HTTP] write error: %s", Update.errorString());
+				}
+				if (final) {
+					if (!Update.end(true)) {
+						dbgprintf(ico_error, "[OTA-HTTP] end failed: %s", Update.errorString());
+					} else {
+						dbgprintf(ico_ok, "[OTA-HTTP] complete: %u bytes", index + len);
+					}
+				}
+			}
+		}
+	);
+#endif // OTA
 
 	// When a client requests an unknown URI (i.e. something other than "/"), call function "handleNotFound"
 	server.onNotFound([](AsyncWebServerRequest *request) {

@@ -12,9 +12,10 @@ Hauptfunktionen:
 - Telnet-Ausgabe für Live-Logs
 - OTA-Update-Unterstützung
 - NTP-Zeitsynchronisierung
-- Pushover-Benachrichtigung bei kritischem Heap
-- Persistentes Bootlog im LittleFS
+- Pushover-Benachrichtigung bei Heap < 10 KB
+- Persistentes Bootlog in SPIFFS
 - ARC-Statistik (Automatic Retries Count) für Funkqualität
+- Langzeit-Crash-Monitoring: RTC-Speicher-Snapshot + IDF Core-Dump-Erfassung
 
 ## 2. Hardware- und Software-Basis
 
@@ -43,8 +44,9 @@ Datei: `platformio.ini`
   - `esp32_devkitc_ota` -> `esp32_devkitc_ota_release`
 
 ### 3.2 Relevante Einstellungen
-- Dateisystem: `LittleFS`
+- Dateisystem: SPIFFS (Partition `min_spiffs.csv`, inkl. 64 KB `coredump`-Partition)
 - `build_type`: `release` und `debug` getrennt je Profil
+- `board_build.sdkconfig = sdkconfig.defaults` (aktiviert IDF Core-Dump-to-Flash in allen Environments)
 - Bibliotheken:
   - `MySensors@>=2.3.2`
   - `AsyncTCP`
@@ -111,17 +113,21 @@ Hinweis: Secrets sind korrekt aus dem Repository ausgelagert.
   - Tabellen für MySensors Command/Type/Unit-Namen
 
 ### 6.2 Ablauf in `setup()`
-1. Reset-Information erfassen
-2. Optional WLAN-Setup (nur bei `MY_CORE_ONLY`)
-3. Telnet-Server starten
-4. NTP initialisieren (`configTime`)
-5. Webserver initialisieren
-6. OTA initialisieren
-7. LittleFS mounten
-8. Boot-/Restart-Metadaten laden/fortschreiben (`/boot_count.txt`, `/last_boot_epoch.txt`, `/last_restart_marker.txt`)
-9. Statistiken initialisieren
-10. Bootzeit setzen
-11. Bootlog in `/bootlog.txt` fortschreiben
+1. MySensors-Task-Handle sichern (`gMySensorsTaskHandle = xTaskGetCurrentTaskHandle()`)
+2. Reset-Information erfassen (`gResetReasonCode`, `gResetReasonRaw`)
+3. Optional WLAN-Setup (nur bei `MY_CORE_ONLY`)
+4. Telnet-Server starten
+5. NTP initialisieren (`configTime`)
+6. Webserver initialisieren
+7. OTA initialisieren
+8. SPIFFS mounten (`gatewayFsBegin()`)
+9. Boot-/Restart-Metadaten laden (`/boot_count.txt`, `/last_boot_epoch.txt`)
+10. Geplanten Restart-Marker lesen und löschen (`consumeLastRestartMarker()`)
+11. RTC-Snapshot auf Crash-Boot prüfen und ggf. nach `/last_state.json` schreiben (`consumeRtcSnapshot()`)
+12. IDF Core-Dump aus Flash-Partition lesen und nach `/coredump_info.txt` schreiben (`readAndSaveCoreDump()`)
+13. Statistiken initialisieren
+14. Bootzeit setzen
+15. Bootlog in `/bootlog.txt` fortschreiben
 
 ### 6.3 Ablauf in `loop()`
 - CPU-Zykluszeit erfassen
@@ -133,7 +139,9 @@ Hinweis: Secrets sind korrekt aus dem Repository ausgelagert.
   - Heap/Fragmentierung und Timingdaten erzeugen
   - Live-Debug/Event aktualisieren
   - Statusinfo für Web-UI aktualisieren
-  - Optional Pushover bei Heap < 10 KB
+  - Pushover-Alarm bei Heap < 10 KB (10240 Bytes)
+- Alle 5 Minuten:
+  - RTC-SRAM-Snapshot schreiben (`writeLastStateSnapshot()`) — kein Flash-I/O, kein Verschleiß
 - Alle 15 Minuten:
   - Heartbeat senden
   - Uptime senden
@@ -153,6 +161,18 @@ WLAN-Recovery-Strategie:
 ### 7.2 Netzwerk
 - Gateway-Port (IP-Gateway): `5003`
 - Max. Clients: `MY_GATEWAY_MAX_CLIENTS 4`
+- **Statische IP** (seit 2.4.1): Feature-Flag `WITH_STATIC_IP` in `src/config.h`
+  (IP/Gateway/Subnetz + **DNS**). `applyStaticIpConfig()` wird in `before()` (vor der
+  ersten MySensors-Verbindung) und am Anfang von `beginWifiConnect()` (Re-Apply nach
+  einem `WiFi.mode(WIFI_OFF)`-Recovery-Zyklus, der die IP-Konfiguration löscht) gesetzt.
+  DNS ist zwingend, weil die `NTP_SERVER[]`-Einträge Hostnamen sind. Flag auskommentieren = DHCP.
+- **Reconnect-Strategie:** Der Arduino-/IDF-eigene Auto-Reconnect ist deaktiviert
+  (`WiFi.setAutoReconnect(false)` + `WiFi.persistent(false)` in `setupWifiEventLogging()`).
+  Damit ist die getaktete, mit Backoff versehene Logik in `loop_Wifi()`/`beginWifiConnect()`
+  alleiniger Reconnect-Pfad (Hintergrund: Task-WDT-Reboots durch AUTH_FAIL, siehe §14).
+- **BSSID-Lock** (optional, über Settings-UI): pinnt auf eine feste AP-BSSID, persistiert in
+  `/wifi_repeater_bssid.txt`. Einschränkung beim Erstverbindungsaufbau siehe §14. Der ESP32
+  ist 2,4-GHz-only — eine 5-GHz-BSSID ist nie erreichbar.
 
 ### 7.3 Inclusion/LED
 - Inclusion-Feature aktiv
@@ -201,9 +221,13 @@ UI-Struktur (5 Tabs):
 - `GET /stats`:
   - Textstatus mit System-, WLAN-, Flash-, Heap-, FS- und Bootlog-Informationen
 - `GET /healthz`:
-  - JSON-Status inkl. `boot_count`, `reset_reason`, `reset_reason_raw`, `planned_restart_marker`, Heap, WiFi, RSSI
+  - JSON-Status inkl. `boot_count`, `reset_reason`, `reset_reason_raw`, `planned_restart_marker`, `heap`, `heap_frag`, `max_free_block`, WiFi, RSSI
 - `GET /bootlog.txt`:
-  - Inhalt des Bootlogs aus LittleFS
+  - Inhalt des Bootlogs aus SPIFFS
+- `GET /api/last-state`:
+  - Pre-Crash-Snapshot als JSON aus `/last_state.json` (404 wenn kein Absturz seit letztem Boot)
+- `GET /api/coredump`:
+  - IDF Core-Dump-Zusammenfassung aus `/coredump_info.txt` (404 wenn kein Absturz seit letztem Boot)
 - `GET /wipe`:
   - löscht `/bootlog.txt`
 - `GET /reconnect`:
@@ -257,24 +281,31 @@ Zuordnung:
 
 Broadcast an alle Nodes erfolgt mit `nodeId=255`.
 
-## 9. Dateisystem (LittleFS)
+## 9. Dateisystem (SPIFFS)
 
 Verwendung:
 - Persistentes Bootlog: `/bootlog.txt`
 - Bootzähler: `/boot_count.txt`
 - Letzter Bootzeitpunkt: `/last_boot_epoch.txt`
 - Persistenter Restart-Marker: `/last_restart_marker.txt`
+- Node-Namen-Template: `/nodes.json`
+- WiFi-Tuning: `/wifi_repeater_bssid.txt`, `/wifi_authfail_backoff_ms.txt`
+- **Pre-Crash-Snapshot: `/last_state.json`** — wird einmalig beim Boot nach einem Absturz aus dem RTC-SRAM geschrieben; während Normalbetrieb nicht vorhanden
+- **Core-Dump-Zusammenfassung: `/coredump_info.txt`** — wird einmalig beim Boot nach einem Absturz aus der IDF-Flash-Partition geschrieben; während Normalbetrieb nicht vorhanden
 - Diagnoseausgabe via `/stats`
 - Lesen/Löschen via Web-Endpunkte
 
 Wichtige Nebenwirkung:
-- OTA-Start ruft `LittleFS.end()` auf (sauber vor Updatevorgang)
+- OTA-Start ruft `SPIFFS.end()` auf (sauber vor Updatevorgang)
+
+RTC-SRAM (kein SPIFFS):
+- `gRtcSnapshot` (`RTC_DATA_ATTR`) — alle 5 Minuten aktualisierter Systemzustand; überlebt Warm-Resets, wird bei Stromausfall gelöscht
 
 ## 10. Benachrichtigungen (Pushover)
 
 - HTTPS-POST an `https://api.pushover.net/1/messages.json`
 - TLS-Client mit `setInsecure()`
-- Trigger im Sekundentakt bei niedrigem Heap (`<10 KB`, mit Anti-Spam-Flag)
+- Trigger im Sekundentakt bei niedrigem Heap (< 10 KB = 10240 Bytes, mit Anti-Spam-Flag)
 
 ## 11. Logging und Diagnose
 
@@ -308,6 +339,8 @@ Regelmäßig publiziert:
 - `src/style_css.h`: CSS (PROGMEM)
 - `src/svg_gz.h`: komprimierte SVG-Assets
 - `platformio.ini`: Build- und Uploadprofile
+- `sdkconfig.defaults`: IDF-Konfiguration (aktiviert Core-Dump-to-Flash)
+- `monitor_gateway.sh`: Langzeit-Crash-Monitor (Cron, CSV-Logging, Crash-Artefakte, Backtrace-Dekodierung)
 - `readme.md`: Kurzanleitung/Wiring
 - `otaupload.sh`: OTA-Helferskript
 - `data/`, `static/`: Asset-Quellen/Varianten für Webinhalte
@@ -322,11 +355,72 @@ Regelmäßig publiziert:
 - Das Projekt unterstützt derzeit ESP32-Zielplattformen mit getrennten Debug-/Release-Profilen (`esp32_devkitc_serial_*`, `esp32_devkitc_ota_*`).
 - Bei sehr großer Info-/Debug-Ausgabe kann die UI-Last steigen; daher sind Live-Updates und Debug einzeln schaltbar.
 - Einige Texte sind gemischt Deutsch/Englisch; für Teamwartung wäre einheitliche Sprache sinnvoll.
+- Core-Dump-Backtrace-Adressen sind nur mit dem passenden ELF-File dekodierbar (`.pio/build/.../firmware.elf`). Das `monitor_gateway.sh`-Skript übernimmt dies automatisch via `xtensa-esp32-elf-addr2line`.
+- Der Core-Dump (`CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH`) erfordert einen vollständigen Rebuild nach Änderung von `sdkconfig.defaults`, da die IDF-Komponente neu konfiguriert werden muss.
+- Hinweis: `board_build.sdkconfig = sdkconfig.defaults` ist auf der Standard-Plattform `espressif32 @ 6.10.0` (vorkompilierter Arduino-Core) wirkungslos; die `sdkconfig.defaults` wird dort nicht angewandt. `CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH` ist im Arduino-Core ohnehin standardmäßig aktiv.
 
-## 15. Empfohlene nächste Schritte
+### 14.1 WLAN-Stabilität, Task-Watchdog und Stromversorgung (Analyse 06/2026)
+
+- **Task-Watchdog-Reboots durch AUTH_FAIL:** An einem WPA2/WPA3-Mixed- bzw. schwach
+  versorgten/empfangenen AP scheitert die ESP32-Assoziation zeitweise mit Disconnect-Reason
+  202 (AUTH_FAIL). Der IDF-`wifi`-Task belegt dann Core 0 und lässt `IDLE0` verhungern → der
+  IDF-**Task-Watchdog** rebootet (`esp_reset_reason() == 6 == ESP_RST_TASK_WDT`). Da das
+  Monitoring nur alle 5 min pollt, wirkte das wie „alle 5 Minuten“, real ~alle 15–35 s.
+  Gegenmaßnahme: Arduino-Auto-Reconnect deaktiviert (§7.2). Beste Abhilfe: WPA2-only-AP,
+  stabile Versorgung, starkes Signal.
+- **Brownout / Stromversorgung:** Bei marginaler Versorgung rebootet das Gateway in einer
+  schnellen `POWERON_RESET`-Schleife bereits im ROM-Bootloader (vor der App), erkennbar an
+  wiederholtem `rst:0x1` bzw. `try 0x400805e4` ohne App-Ausgabe. Ein `POWERON_RESET` (rst:0x1)
+  ist ein Hardware-Reset — im Gegensatz zu einem Software-Crash (`rst:0xc`/`SW_CPU_RESET`).
+  Ursache ist ein Spannungseinbruch beim Hochfahren von CPU (240 MHz) und Funk. Test: per
+  esptool im Download-Modus ist der Chip stabil, nur im Run-Modus bricht er ein. Abhilfe:
+  belastbare Stromquelle und **Stützkondensator am nRF24L01+** (10–47 µF direkt an VCC/GND).
+  Ein einbrechender 3,3-V-Rail verschlechtert zusätzlich die WLAN-Assoziation.
+- **BSSID-Lock greift nicht beim Erstverbindungsaufbau (Designlücke, offen):** Der erste
+  WLAN-Connect erfolgt durch die MySensors-Bibliothek ohne BSSID. Der BSSID-Lock aus
+  `beginWifiConnect()` wirkt nur bei einem firmware-getriebenen Reconnect (nach einem echten
+  Verbindungsabbruch). Zusätzlich nutzt der `/reconnect`-Endpunkt `WiFi.reconnect()` und
+  ignoriert den Lock. Folge: Das Gateway bleibt ggf. am stärksten/zuerst gescannten AP,
+  selbst wenn per Lock eine andere BSSID gewünscht ist. **Hinweis zu Fritz-BSSIDs:** BSSIDs,
+  die sich nur im ersten Oktett unterscheiden (z. B. `F0:…` vs. `F6:…` bei identischen
+  restlichen 5 Oktetten), gehören zum *selben* Fritz-Gerät (unterschiedliche Bänder/SSIDs) —
+  nicht zu Box vs. Repeater. Lösungsvorschlag siehe §16.
+- **Reset-Reason-Tabelle korrigiert (2.4.1):** `reset_reasons_esp32[]` enthielt
+  ROM-`rtc_get_reset_reason()`-Texte, wurde aber mit `esp_reset_reason()` indiziert → falsche
+  Klartexte (Code 6 als „SLC module“ statt Task-WDT). Tabelle auf `esp_reset_reason_t` umgestellt.
+- **Software-Watchdog erweitert (2.4.1):** `checkTaskHealthWatchdog()` rebootet nun auch bei
+  einem Stall des System-Tasks (Core 0), nicht mehr nur des MySensors-Tasks (Core 1).
+- **Core-Dump-Build-Fix (2.4.1):** `summary.ex_info.exc_pc` existiert nicht; korrekt ist
+  `summary.exc_pc` (war ein harter Compile-Fehler, der die Crash-Monitoring-Funktion am Bauen hinderte).
+
+## 15. Crash-Analyse-Workflow
+
+Nach einem erkannten Absturz (Pushover-Benachrichtigung oder manuelle Prüfung von `~/.gw_monitor/`):
+
+1. `~/.gw_monitor/crash_<timestamp>/summary.txt` — Zeitpunkt, boot_count-Sprung, Heap-Stand
+2. `bootlog.txt` — Reset-Grund der letzten Boots
+3. `last_state.json` — Systemzustand bis zu 5 Minuten vor dem Absturz (Heap, Stack-Wasserzeichen, RSSI)
+4. `coredump_info.txt` — Crashed Task, Exception-Ursache, PC, Backtrace-Adressen
+5. `backtrace_decoded.txt` — dekodierter Backtrace mit Quelldatei und Zeilennummern
+
+Manuelle Backtrace-Dekodierung:
+```bash
+~/.platformio/packages/toolchain-xtensa-esp32/bin/xtensa-esp32-elf-addr2line \
+  -e .pio/build/esp32_devkitc_serial_release/firmware.elf \
+  -afip 0x400d1234 0x400d5678 ...
+```
+
+## 16. Empfohlene nächste Schritte
 
 1. `credentials.h`-Pfad vereinheitlichen (z. B. über Build-Flags/Include-Pfad), um Portabilität zu erhöhen.
 2. Optional: Web-UI und Asset-Quellen (`data/static` vs. PROGMEM-Headers) mit einem klaren Build-Generierungsprozess dokumentieren.
 3. Optional: Kleine Tests/Checks für ARC-Reporting, Bootlog-Rotation und Heap-Alarm ergänzen.
-4. Optional: Crash-Backtrace-Dekodierung als festen Wartungsablauf (inkl. Script) dokumentieren.
+4. **BSSID-Lock auf den Erstverbindungsaufbau ausweiten (Addon, zur Entscheidung):** Den
+   BSSID-Lock bereits beim ersten Connect anwenden (z. B. in `before()` per `WiFi.config()`
+   oder durch einen gesteuerten Reconnect direkt nach dem MySensors-Connect, falls die aktuell
+   verbundene BSSID vom Lock abweicht) und den `/reconnect`-Endpunkt von `WiFi.reconnect()` auf
+   `beginWifiConnect()` umstellen, damit der Lock auch dort greift. Damit würde gezieltes
+   AP-Steering (z. B. auf einen Repeater) zuverlässig funktionieren. **Aktuell nicht nötig**,
+   da das Gateway direkt an der Fritz!Box hängt (Hintergrund siehe §14.1, „BSSID-Lock greift
+   nicht beim Erstverbindungsaufbau“).
 

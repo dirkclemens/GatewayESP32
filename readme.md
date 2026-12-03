@@ -159,7 +159,46 @@ Der Gateway stellt einen schlanken JSON-Endpoint bereit:
 GET /healthz
 ```
 
-Beispiel-Felder: `boot_count`, `last_boot_epoch`, `reset_reason_code`, `reset_reason`, `reset_reason_raw`, `planned_restart_marker`, `uptime_s`, `heap`, `rssi`, `wifi_connected`, `sse_clients`.
+Felder: `boot_count`, `last_boot_epoch`, `reset_reason_code`, `reset_reason`, `reset_reason_raw`, `planned_restart_marker`, `uptime_s`, `heap`, `heap_frag`, `max_free_block`, `rssi`, `wifi_connected`, `sse_clients`.
+
+### Langzeit-Monitoring mit `monitor_gateway.sh`
+
+Das Skript `monitor_gateway.sh` läuft per Cron alle 5 Minuten und überwacht den Gateway ohne Claude-Token-Kosten:
+
+```bash
+# Pushover-Token in monitor_gateway.sh eintragen, dann:
+crontab -e
+# Zeile hinzufügen:
+*/5 * * * * /Users/dirk/PlatformIO/MySensorsHA/GatewayESP32/monitor_gateway.sh
+```
+
+Bei erkanntem Absturz (`boot_count` gestiegen) werden automatisch gespeichert:
+
+- `bootlog.txt` — Bootlog mit Reset-Grund
+- `last_state.json` — Systemzustand vor dem Absturz (Heap, RSSI, Stack-Wasserzeichen)
+- `coredump_info.txt` — IDF Core-Dump-Zusammenfassung (Crashed Task, Exception-Ursache, PC, Backtrace)
+- `backtrace_decoded.txt` — dekodierter Backtrace (wenn ELF vorhanden)
+
+Logs unter: `~/.gw_monitor/`
+
+### Pre-Crash-Snapshot (RTC-Speicher)
+
+Der Gateway schreibt alle 5 Minuten einen Snapshot in den **RTC-SRAM** des ESP32 (kein Flash, kein Verschleiß). Der RTC-SRAM überlebt Warm-Resets (Panic, Watchdog, `esp_restart()`), wird aber bei Stromausfall gelöscht.
+
+Beim nächsten Boot nach einem Absturz (`ESP_RST_PANIC`, `ESP_RST_INT_WDT`, `ESP_RST_TASK_WDT`, `ESP_RST_WDT`) wird der Snapshot einmalig in `/last_state.json` auf SPIFFS geschrieben und per `GET /api/last-state` abrufbar.
+
+Felder in `last_state.json`: `ts`, `epoch`, `uptime_s`, `heap`, `frag`, `max_block`, `rssi`, `wifi`, `sys_stack_hwm`, `mys_stack_hwm`
+
+### Core-Dump (IDF Flash-Partition)
+
+Bei einem Absturz speichert die ESP-IDF automatisch einen Core-Dump in der dedizierten `coredump`-Flash-Partition (64 KB, bereits in `min_spiffs.csv` vorhanden). Aktiviert durch `sdkconfig.defaults`:
+
+```
+CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y
+CONFIG_ESP_COREDUMP_DATA_FORMAT_BIN=y
+```
+
+Beim nächsten Boot wird die Zusammenfassung (Crashed Task, Exception-Ursache, PC, Backtrace-Adressen) einmalig nach `/coredump_info.txt` geschrieben und per `GET /api/coredump` abrufbar. Die Flash-Partition wird danach gelöscht, um veraltete Daten zu vermeiden.
 
 ### Reboot-Diagnose und Stabilität
 
@@ -178,10 +217,24 @@ WLAN-Recovery ist zweistufig umgesetzt:
 
 Damit sind ungeplante Abstürze besser von absichtlich ausgelösten Neustarts unterscheidbar.
 
-### Dateizugriff auf LittleFS
+**WLAN-Reconnect & statische IP (ab 2.4.1):**
+
+- Der Arduino-/IDF-Auto-Reconnect ist deaktiviert (`WiFi.setAutoReconnect(false)`); alleiniger
+  Reconnect-Pfad ist die getaktete Logik mit Backoff in `loop_Wifi()`. Hintergrund: An manchen
+  APs (WPA2/WPA3-Mixed, schwaches Signal) führt wiederholter `AUTH_FAIL` sonst zu einem
+  Busy-Loop des `wifi`-Tasks → IDF-**Task-Watchdog**-Reboot (`ESP_RST_TASK_WDT`).
+- Statische IP über `WITH_STATIC_IP` in `src/config.h` (inkl. **DNS**, da NTP Hostnamen nutzt);
+  auskommentieren = DHCP.
+- Der ESP32 ist **2,4-GHz-only**. Wenn das Gateway am „falschen“ (entfernten) AP hängt, prüfen,
+  ob der nähere AP/Repeater 2,4 GHz anbietet. Details und der bekannte BSSID-Lock-Vorbehalt:
+  `PROJEKTDOKUMENTATION.md` §14.1 / §16.
+
+### Dateizugriff auf SPIFFS
 
 - `GET /fs` → listet Dateien als JSON
 - `GET /fs?path=/bootlog.txt` → liefert die angeforderte Datei
+- `GET /api/last-state` → Pre-Crash-Snapshot als JSON (nur nach Absturz vorhanden)
+- `GET /api/coredump` → IDF Core-Dump-Zusammenfassung (nur nach Absturz vorhanden)
 
 Pfadvalidierung ist aktiv (`/`-Pflicht, kein `..`).
 
@@ -283,6 +336,14 @@ exit 0
 | SCK | GPIO18 | SPI SCK |
 | MISO | GPIO19 | SPI MISO |
 | MOSI | GPIO23 | SPI MOSI |
+
+> **Wichtig – Stützkondensator:** Einen **10–47 µF**-Elko (gern zusätzlich 100 nF) direkt an
+> **VCC↔GND** des nRF24L01+ setzen. Die TX-Stromspitzen des Funkmoduls können sonst zusammen mit
+> dem WLAN-Sendebetrieb den 3,3-V-Rail einbrechen lassen → **Brownout**. Symptom: schnelle
+> `POWERON_RESET`-Schleife im ROM-Bootloader (wiederholtes `rst:0x1` / `try 0x400805e4`, keine
+> App-Ausgabe) und/oder instabile WLAN-Assoziation. Außerdem auf eine belastbare Stromquelle
+> achten (nicht an einem schwachen/throttelnden USB-Port betreiben). Siehe
+> `PROJEKTDOKUMENTATION.md` §14.1.
 
 ## Ressourcen
 

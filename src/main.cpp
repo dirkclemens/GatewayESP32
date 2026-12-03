@@ -146,9 +146,11 @@ static uint32_t gBootLogMaxEntries = BOOTLOG_MAX_ENTRIES;
 #include <ArduinoOTA.h> // neu seit 2.2
 #endif
 
-#ifdef PUSHOVER
-#include <WiFiClientSecure.h>
-#endif // PUSHOVER
+#include <HTTPClient.h>
+#include "notifications.h"
+#ifndef MQTT_TELEMETRY_INTERVAL_MS
+#define MQTT_TELEMETRY_INTERVAL_MS 300000UL
+#endif
 boolean alertSent = false;
 
 ////////////////////////////////////////////////////////////////////////
@@ -1661,6 +1663,7 @@ static volatile bool wifiGotIpEventPending = false;
 static const char *WIFI_REPEATER_BSSID_FILE = "/wifi_repeater_bssid.txt";
 static const char *WIFI_AUTHFAIL_BACKOFF_FILE = "/wifi_authfail_backoff_ms.txt";
 static const char *WIFI_AUTHFAIL_BACKOFF_THRESHOLD_FILE = "/wifi_authfail_backoff_threshold.txt";
+static const char *WIFI_TX_POWER_FILE = "/wifi_tx_power.txt";
 static const uint32_t WIFI_AUTHFAIL_BACKOFF_MIN_MS = 5000U;
 static const uint32_t WIFI_AUTHFAIL_BACKOFF_MAX_MS = 300000U;
 static const uint32_t WIFI_AUTHFAIL_BACKOFF_THRESHOLD_MIN = 2U;
@@ -1672,6 +1675,11 @@ static char gWifiRepeaterBssidText[18] = {'\0'};
 static bool gWifiForceAnyApFallback = false;
 static uint32_t gWifiAuthFailBackoffMs = CFG_WIFI_AUTHFAIL_BACKOFF_MS;
 static uint8_t gWifiAuthFailBackoffThreshold = static_cast<uint8_t>(CFG_WIFI_AUTHFAIL_STREAK_BACKOFF_THRESHOLD);
+
+// Quarter-dBm steps of the Arduino wifi_power_t enum; anything else is rejected
+// because esp_wifi_set_max_tx_power() silently rounds to these levels anyway.
+static const int8_t WIFI_TX_POWER_LEVELS[] = {-4, 8, 20, 28, 34, 44, 52, 60, 68, 74, 76, 78};
+static int8_t gWifiTxPowerQdBm = static_cast<int8_t>(CFG_WIFI_TX_POWER_QDBM);
 
 static const unsigned long WIFI_RECONNECT_MIN_FAIL_MS = CFG_WIFI_RECONNECT_MIN_FAIL_MS;
 static const unsigned long WIFI_BEGIN_BASE_INTERVAL_MS = CFG_WIFI_RECONNECT_BASE_INTERVAL_MS;
@@ -1870,6 +1878,89 @@ bool setWifiAuthFailBackoffThreshold(uint32_t threshold)
 	return applyWifiAuthFailBackoffThreshold(threshold, true);
 }
 
+static bool isValidWifiTxPowerQdBm(int32_t qdbm)
+{
+	for (size_t i = 0; i < (sizeof(WIFI_TX_POWER_LEVELS) / sizeof(WIFI_TX_POWER_LEVELS[0])); i++) {
+		if (static_cast<int32_t>(WIFI_TX_POWER_LEVELS[i]) == qdbm) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// The radio only accepts a TX power once the WiFi driver is started, and a
+// WiFi.mode(WIFI_OFF) cycle (stage-1 recovery) resets it to the default. Hence
+// this is re-applied on every connect attempt and after every got-IP event.
+static void applyWifiTxPowerToRadio()
+{
+	if (!WiFi.setTxPower(static_cast<wifi_power_t>(gWifiTxPowerQdBm))) {
+		dbgprintf(ico_warning,
+				  "[WiFi] setTxPower(%d.%d dBm) rejected by driver",
+				  gWifiTxPowerQdBm / 4,
+				  ((gWifiTxPowerQdBm % 4) * 25 + 5) / 10);
+	}
+}
+
+static bool applyWifiTxPowerQdBm(int32_t qdbm, bool persist)
+{
+	if (!isValidWifiTxPowerQdBm(qdbm)) {
+		return false;
+	}
+	const int8_t value = static_cast<int8_t>(qdbm);
+	const bool changed = (gWifiTxPowerQdBm != value);
+	gWifiTxPowerQdBm = value;
+	if (persist && changed) {
+		char buf[8] = {'\0'};
+		snprintf(buf, sizeof(buf), "%d", static_cast<int>(value));
+		if (!writeTextFile(WIFI_TX_POWER_FILE, buf)) {
+			return false;
+		}
+	}
+	if (persist) {
+		// Runtime change from the UI: take effect immediately. At boot the radio
+		// is not up yet; before()/beginWifiConnect()/got-IP apply it there.
+		applyWifiTxPowerToRadio();
+	}
+	if (changed) {
+		dbgprintf(ico_info,
+				  "[WiFi] TX power set to %d.%d dBm (qdbm=%d)",
+				  value / 4,
+				  ((value % 4) * 25 + 5) / 10,
+				  static_cast<int>(value));
+	}
+	return true;
+}
+
+static void loadWifiTxPowerFromStorage()
+{
+	char buf[16] = {'\0'};
+	if (!readTextFile(WIFI_TX_POWER_FILE, buf, sizeof(buf))) {
+		return;
+	}
+	char *endp = nullptr;
+	const long v = strtol(buf, &endp, 10);
+	if (endp == buf || !applyWifiTxPowerQdBm(static_cast<int32_t>(v), false)) {
+		dbgprintf(ico_warning,
+				  "[WiFi] invalid stored TX power ignored: %s (allowed -4,8,20,28,34,44,52,60,68,74,76,78)",
+				  buf);
+	}
+}
+
+int32_t getWifiTxPowerQdBm()
+{
+	return static_cast<int32_t>(gWifiTxPowerQdBm);
+}
+
+int32_t getWifiTxPowerActualQdBm()
+{
+	return static_cast<int32_t>(WiFi.getTxPower());
+}
+
+bool setWifiTxPowerQdBm(int32_t qdbm)
+{
+	return applyWifiTxPowerQdBm(qdbm, true);
+}
+
 static void startMdns()
 {
 	if (WiFi.status() != WL_CONNECTED) {
@@ -1916,6 +2007,7 @@ static void applyStaticIpConfig()
 static void beginWifiConnect()
 {
 	applyStaticIpConfig();
+	applyWifiTxPowerToRadio();
 #if defined(MY_WIFI_SSID) && defined(MY_WIFI_PASSWORD)
 	if (gWifiRepeaterBssidLocked && !gWifiForceAnyApFallback) {
 		dbgprintf(ico_info, "[WiFi] connect using locked repeater BSSID %s", gWifiRepeaterBssidText);
@@ -2092,6 +2184,7 @@ void loop_Wifi()
 				  wifiStatusToString(status),
 				  static_cast<int>(status),
 				  WiFi.RSSI());
+		applyWifiTxPowerToRadio();
 		requestNtpSync(true);
 		startMdns();
 	}
@@ -2293,50 +2386,144 @@ void setup_wifi()
 #endif
 
 //=====================================================================
-#pragma region pushover function
-/* 
- *	send alerts via Pushover.net API (registration necessary)
- */
-void pushover(const char *message, const char *title = "MySensors Gateway")
+#pragma region MQTT status/alert (dedicated client with LWT)
+// Pushover/ntfy live in notifications.{h,cpp}. This block adds a cheap,
+// reliable alert channel over the local MQTT broker plus an MQTT Last-Will
+// (LWT) so the broker auto-announces "offline" if the gateway dies — which a
+// device-originated push can never do. A Home Assistant automation turns these
+// topics into mobile notifications.
+//
+// Uses its own PubSubClient instance (the MySensors gateway client is private
+// and sets no LWT). PubSubClient is already compiled into this TU via
+// MySensors.h. This instance is only touched from the system task (core 0).
+#if defined(WITH_MQTT) && defined(MQTT_STATUS)
+static WiFiClient   gStatusMqttClient;
+static PubSubClient gStatusMqtt(gStatusMqttClient);
+static unsigned long gStatusMqttLastTryMs = 0;
+static bool gStatusBootAlertSent = false;
+
+static const char *STATUS_TOPIC    = MQTT_STATUS_TOPIC "/status";
+static const char *ALERT_TOPIC     = MQTT_STATUS_TOPIC "/alert";
+static const char *TELEMETRY_TOPIC = MQTT_STATUS_TOPIC "/telemetry";
+
+static bool mqttStatusConnect()
 {
-	WiFiClientSecure client;
-	HTTPClient http;
-	client.setInsecure();
-	Serial.println("Pushover: connecting ...");
-	if (!client.connect("api.pushover.net", 443))
-	{
-		char err_buf[100];
-		(void)err_buf;
-		Serial.printf_P(PSTR("Pushover: connection failed. Could not connect to api.pushover.net:443.\n"));
+	if (WiFi.status() != WL_CONNECTED) {
+		return false;
 	}
+	const IPAddress brokerIp(MY_CONTROLLER_IP_ADDRESS);
+	gStatusMqtt.setServer(brokerIp, MY_PORT);
 
-	// +"&device="+_device
-	// +"&url="+_url+"&url_title="+_urltitle
-	// +&retry="+_retry
-	// +"&expire="+_expire
-	// +"&sound="+_sound
-	// +"&timestamp=")+_timestamp
-	// +"&html=1"
+	// LWT: retained "offline" published by the broker on an unclean disconnect.
+	bool ok;
+#if defined(MY_MQTT_USER)
+	ok = gStatusMqtt.connect(MQTT_STATUS_CLIENT_ID, MY_MQTT_USER, MY_MQTT_PASSWORD,
+							 STATUS_TOPIC, 0, true, "offline");
+#else
+	ok = gStatusMqtt.connect(MQTT_STATUS_CLIENT_ID, STATUS_TOPIC, 0, true, "offline");
+#endif
+	if (!ok) {
+		dbgprintf(ico_warning, "[MQTT-STATUS] connect failed (state=%d)", gStatusMqtt.state());
+		return false;
+	}
+	gStatusMqtt.publish(STATUS_TOPIC, "online", true); // retained
+	dbgprintf(ico_ok, "[MQTT-STATUS] connected, %s=online", STATUS_TOPIC);
 
-	int _priority = 0;
-	char pushmessage[256] = {'\0'};
-	if (snprintf(pushmessage, sizeof(pushmessage),
-				 "token=%s&user=%s&title=%s&message=%s&priority=%d",
-				 _token,
-				 _user,
-				 title,
-				 message,
-				 _priority) < 0) // Means append did not (entirely) fit
-	{
-		pushmessage[0] = '\0';
+	// One-shot boot alert if the previous reset was a crash.
+	if (!gStatusBootAlertSent) {
+		gStatusBootAlertSent = true;
+		const auto reason = static_cast<esp_reset_reason_t>(gResetReasonCode);
+		if (reason == ESP_RST_PANIC || reason == ESP_RST_INT_WDT ||
+			reason == ESP_RST_TASK_WDT || reason == ESP_RST_WDT) {
+			char msg[96];
+			snprintf(msg, sizeof(msg), "Gateway rebooted after crash (%s)",
+					 getResetReasonText(gResetReasonCode));
+			gStatusMqtt.publish(ALERT_TOPIC, msg);
+		}
 	}
-	else
-	{
-		http.begin(client, "https://api.pushover.net/1/messages.json");
-		int httpCode = http.POST((uint8_t *)pushmessage, sizeof(pushmessage));
-		dbgprintf(httpCode < 0 ? ico_error : ico_ok, "Pushover: posting result: ", httpCode);
+	return true;
+}
+
+static void mqttStatusLoop()
+{
+	if (WiFi.status() != WL_CONNECTED) {
+		return;
 	}
-	pushmessage[0] = '\0';
+	if (!gStatusMqtt.connected()) {
+		const unsigned long now = millis();
+		if ((now - gStatusMqttLastTryMs) < 5000UL) {
+			return;
+		}
+		gStatusMqttLastTryMs = now;
+		mqttStatusConnect();
+		return;
+	}
+	gStatusMqtt.loop();
+}
+
+// Cheap, reliable alert (reuses the open connection, no TLS). Primary alert path.
+bool mqttPublishAlert(const char *message)
+{
+	if (!gStatusMqtt.connected() && !mqttStatusConnect()) {
+		return false;
+	}
+	const bool ok = gStatusMqtt.publish(ALERT_TOPIC, message);
+	dbgprintf(ok ? ico_ok : ico_error, "[MQTT-STATUS] alert -> %s : %s", ALERT_TOPIC, message);
+	return ok;
+}
+
+// Periodic gateway health snapshot (retained JSON). Uses real IDF heap APIs
+// (the getMaxFreeBlockBytes/getHeapFragmentationPct helpers are 0-stubs on ESP32).
+bool mqttPublishTelemetry()
+{
+	if (!gStatusMqtt.connected()) {
+		return false; // mqttStatusLoop() handles reconnect; retry next cycle
+	}
+	const SharedStatsSnapshot st = snapshotStats();
+	const uint32_t sysHwm = gSystemTaskHandle    ? uxTaskGetStackHighWaterMark(gSystemTaskHandle)    : 0U;
+	const uint32_t mysHwm = gMySensorsTaskHandle ? uxTaskGetStackHighWaterMark(gMySensorsTaskHandle) : 0U;
+
+	char payload[480];
+	const int n = snprintf(payload, sizeof(payload),
+		"{\"up\":%lu,\"heap\":%lu,\"heap_min\":%lu,\"heap_blk\":%lu,"
+		"\"rssi\":%d,\"bssid\":\"%s\",\"ip\":\"%s\",\"boot\":%lu,\"rst\":%u,"
+		"\"ntp\":%u,\"temp\":%.1f,\"sys_hwm\":%lu,\"mys_hwm\":%lu,"
+		"\"gw_rx\":%lu,\"gw_tx\":%lu,\"tx_err\":%lu}",
+		static_cast<unsigned long>(millis() / 1000UL),
+		static_cast<unsigned long>(ESP.getFreeHeap()),
+		static_cast<unsigned long>(ESP.getMinFreeHeap()),
+		static_cast<unsigned long>(ESP.getMaxAllocHeap()),
+		static_cast<int>(WiFi.RSSI()),
+		WiFi.BSSIDstr().c_str(),
+		WiFi.localIP().toString().c_str(),
+		static_cast<unsigned long>(bootCount),
+		static_cast<unsigned>(gResetReasonCode),
+		static_cast<unsigned>(isTimeSane() ? 1U : 0U),
+		temperatureRead(),
+		static_cast<unsigned long>(sysHwm),
+		static_cast<unsigned long>(mysHwm),
+		static_cast<unsigned long>(st.gatewayRxMessage),
+		static_cast<unsigned long>(st.gatewayTxMessage),
+		static_cast<unsigned long>(st.indicatorTxErrors));
+	if (n <= 0 || n >= static_cast<int>(sizeof(payload))) {
+		return false;
+	}
+	const bool ok = gStatusMqtt.publish(TELEMETRY_TOPIC, payload, true); // retained
+	dbgprintf(ok ? ico_ok : ico_error, "[MQTT-STATUS] telemetry (%d B) -> %s", n, TELEMETRY_TOPIC);
+	return ok;
+}
+#else
+static inline void mqttStatusLoop() {}
+bool mqttPublishAlert(const char *) { return false; }
+static inline bool mqttPublishTelemetry() { return false; }
+#endif
+
+// Raise an alert through the reliable MQTT path (primary) and the best-effort
+// HTTPS push (secondary; may fail at very low heap).
+static void raiseAlert(const char *message, const char *title = "MySensors Gateway")
+{
+	mqttPublishAlert(message);
+	notify(message, title);
 }
 //---------------------------------------------------------------------
 #pragma endregion
@@ -2400,6 +2587,13 @@ void before()
 	// already uses the fixed IP (and a real DNS server for NTP hostnames).
 	WiFi.mode(WIFI_STA);
 	applyStaticIpConfig();
+	// before() runs ahead of setup(), so the persisted TX power has to be read
+	// here to already cover the first association -- MySensors does that one with
+	// its own WiFi.begin(), which never passes through beginWifiConnect().
+	// WIFI_STA has started the driver, so setTxPower() sticks from here on.
+	gatewayFsBegin();
+	loadWifiTxPowerFromStorage();
+	applyWifiTxPowerToRadio();
 }
 //---------------------------------------------------------------------
 #pragma endregion
@@ -2731,7 +2925,7 @@ void setup()
 
 	if (WiFi.status() == WL_CONNECTED)
 	{
-		// pushover("Gateway successfully started");
+		// notify("Gateway successfully started");
 	}
 	
 	// boolean fsOK = 
@@ -2907,7 +3101,7 @@ static void loopSystemCore()
 		uint32_t heap = ESP.getFreeHeap();
 		if ((alertSent == false) && (heap < 10240UL))
 		{
-			pushover("Heap size < 10Kb !!!");
+			raiseAlert("Heap size < 10Kb !!!");
 			alertSent = true;
 		}
 		else
@@ -2995,6 +3189,17 @@ static void loopSystemCore()
 		}
 	}
 
+	mqttStatusLoop();
+
+	{
+		// First publish ~12 s after boot (once connected), then every interval.
+		static unsigned long lastTelemetryMs = 0;
+		const unsigned long now = millis();
+		const bool due = (lastTelemetryMs == 0) || ((now - lastTelemetryMs) >= MQTT_TELEMETRY_INTERVAL_MS);
+		if (due && now >= 12000UL && mqttPublishTelemetry()) {
+			lastTelemetryMs = now;
+		}
+	}
 }
 
 static void loopMySensorsCore()

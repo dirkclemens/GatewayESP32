@@ -34,13 +34,13 @@ const char index_html[] PROGMEM = R"=====(
 
   // ── App state ─────────────────────────────────────────────────────
   var nodeNames = {};
-  var sensorState = {}; // { nodeId: { sensorId: {value,time,type} } }
+  var sensorState = {}; // { nodeId: { sensorId: {value,time,type,template} } }
   var debugLines = [], indicatorLines = [];
   var telemetryHistory = [];
   var maxLogLines = 20, maxTelemetryPoints = 60;
   var logLevel = 'info', currentTab = 'messages';
   var intervalChoices = [1,2,5,10,15,20,30,45,60];
-  var webSettings = { debugCompiled: true, debugEnabled: false, liveUiEnabled: true, telnetEnabled: false, otaEnabled: false, otaWindowSec: 0, intervalSec: 1, wifiBssidLocked: false, wifiBssid: '', bootlogMax: 200, wifiAuthFailBackoffSec: 60, wifiAuthFailBackoffThreshold: 5 };
+  var webSettings = { debugCompiled: true, debugEnabled: false, liveUiEnabled: true, telnetEnabled: false, otaEnabled: false, otaWindowSec: 0, intervalSec: 1, wifiBssidLocked: false, wifiBssid: '', bootlogMax: 200, wifiAuthFailBackoffSec: 60, wifiAuthFailBackoffThreshold: 5, wifiTxPowerQdBm: 78, wifiTxPowerActualQdBm: 78 };
   var sseConnected = false;
   var mqttConnected = null;
 
@@ -56,12 +56,15 @@ const char index_html[] PROGMEM = R"=====(
     var t = parseInfoStat(html, 'current time') || '';
     var u = parseInfoStat(html, 'runtime') || '';
     var b = parseInfoStat(html, 'build') || '';
+    var r = parseInfoStat(html, 'rssi') || '';       
     var tEl = document.getElementById('infoCurrentTimeVal');
     var uEl = document.getElementById('infoUptimeVal');
     var bEl = document.getElementById('infoBuildVal');
+    var rEl = document.getElementById('infoRssiVal');
     if (tEl) tEl.textContent = t;
     if (uEl) uEl.textContent = u;
     if (bEl) bEl.textContent = b;
+    if (rEl) rEl.textContent = r;
   }
 
   function renderConnStatus() {
@@ -214,6 +217,20 @@ const char index_html[] PROGMEM = R"=====(
     if (authThresholdHint) {
       authThresholdHint.textContent = 'AUTH_FAIL Schwellwert: ' + (webSettings.wifiAuthFailBackoffThreshold || 5);
     }
+    var txPowerSelect = document.getElementById('wifiTxPowerSelect');
+    if (txPowerSelect) {
+      txPowerSelect.value = String(webSettings.wifiTxPowerQdBm);
+    }
+    var txPowerHint = document.getElementById('wifiTxPowerHint');
+    if (txPowerHint) {
+      txPowerHint.textContent = 'Radio meldet: ' + qdbmToText(webSettings.wifiTxPowerActualQdBm);
+    }
+  }
+
+  function qdbmToText(qdbm) {
+    var q = parseInt(qdbm, 10);
+    if (!isFinite(q)) return '-';
+    return (q / 4).toFixed(1).replace('.0', '') + ' dBm';
   }
 
   function loadWebSettings() {
@@ -330,6 +347,17 @@ const char index_html[] PROGMEM = R"=====(
       });
   }
 
+  function saveWifiTxPower() {
+    var el = document.getElementById('wifiTxPowerSelect');
+    if (!el) return;
+    postWebSettings('wifiTxPowerQdBm=' + encodeURIComponent(el.value))
+      .catch(function(e){
+        alert('TX-Power konnte nicht gesetzt werden.');
+        console.log('tx power update failed', e);
+        applyWebSettings();
+      });
+  }
+
   function saveWifiAuthFailBackoffThreshold() {
     var el = document.getElementById('wifiAuthFailBackoffThresholdInput');
     if (!el) return;
@@ -373,9 +401,35 @@ const char index_html[] PROGMEM = R"=====(
     if (obj.cmd === 'C_SET' && obj.accepted === 1) {
       var nid = String(obj.sender), sid = String(obj.sensor);
       if (!sensorState[nid]) sensorState[nid] = {};
-      sensorState[nid][sid] = { value: obj.payload, time: obj.time, type: obj.msgtype };
+      var prev = sensorState[nid][sid] || {};
+      sensorState[nid][sid] = {
+        value: obj.payload,
+        time: obj.time,
+        type: obj.msgtype,
+        label: prev.label || '',
+        template: (prev.template === 1) ? 1 : 0
+      };
       if (currentTab === 'sensors') renderSensorPanel();
     }
+  }
+
+  function reloadNodesTemplate() {
+    fetch('/api/nodes-template-reload', { method: 'POST' })
+      .then(function(r){
+        return r.json().then(function(d){
+          return { ok: r.ok, data: d || {} };
+        });
+      })
+      .then(function(res){
+        if (!res.ok || !res.data.ok) {
+          throw new Error((res.data && res.data.error) ? res.data.error : 'reload failed');
+        }
+        loadSensorState();
+        alert('nodes.json neu geladen (created=' + (res.data.created || 0) + ', marked=' + (res.data.marked || 0) + ')');
+      })
+      .catch(function(e){
+        alert('nodes.json Reload fehlgeschlagen: ' + e.message);
+      });
   }
 
   function isBinarySwitchType(type) {
@@ -520,7 +574,9 @@ const char index_html[] PROGMEM = R"=====(
       sensorState[nid][sid] = {
         value: String(res.data.state),
         time: res.data.time || prev.time || '',
-        type: res.data.type || prev.type || 'V_STATUS'
+        type: res.data.type || prev.type || 'V_STATUS',
+        label: prev.label || '',
+        template: (prev.template === 1) ? 1 : 0
       };
       if (currentTab === 'sensors') renderSensorPanel();
     }).catch(function(e){
@@ -557,11 +613,18 @@ const char index_html[] PROGMEM = R"=====(
       }
       sids.forEach(function(sid) {
         var s = nodeData[sid];
+        var isTemplateSensor = (s && s.template === 1);
+        var hasSensorLabel = !!(s && s.label && String(s.label).trim());
+        var sensorTypeSlot = hasSensorLabel
+          ? '<span class="s-type"><span class="s-label">'+esc(s.label)+'</span></span>'
+          : '<span class="s-type">'+esc(s.type||'')+'</span>';
+        var sensorBadge = isTemplateSensor ? '' : '<span class="sensor-badge-new" title="nicht in nodes.json">neu</span>';
         if (isBinarySwitchType(s.type)) {
           var isOn = parseBinarySwitchValue(s.value) === 1;
           html += '<div class="sensor-row sensor-row-switch">' +
             '<span class="s-sid">'+sid+'</span>' +
-            '<span class="s-type">'+esc(s.type||'')+'</span>' +
+            sensorTypeSlot +
+            sensorBadge +
             '<span class="s-val">'+(isOn ? 'ON' : 'OFF')+'</span>' +
             '<label class="ui-switch" title="V_STATUS schalten">' +
             '<input type="checkbox"'+(isOn ? ' checked' : '')+' onchange="toggleBinarySensor('+parseInt(nid, 10)+','+parseInt(sid, 10)+',this)">' +
@@ -571,7 +634,8 @@ const char index_html[] PROGMEM = R"=====(
         } else {
           html += '<div class="sensor-row">' +
             '<span class="s-sid">'+sid+'</span>' +
-            '<span class="s-type">'+esc(s.type||'')+'</span>' +
+            sensorTypeSlot +
+            sensorBadge +
             '<span class="s-val">'+esc(s.value||'')+'</span>' +
             '<span class="s-time">'+esc(s.time||'')+'</span></div>';
         }
@@ -670,33 +734,75 @@ const char index_html[] PROGMEM = R"=====(
   function loadNodeNames() {
     fetch('/api/node-names')
       .then(function(r){ return r.json(); })
-      .then(function(d){ nodeNames=d||{}; renderNodeNamesTable(); })
-      .catch(function(e){ console.log('node names failed', e); });
-  }
-  function renderNodeNamesTable() {
-    var keys = Object.keys(nodeNames).sort(function(a,b){ return parseInt(a)-parseInt(b); });
-    var html = '<table class="nodes-table"><thead><tr><th>ID</th><th>Name</th></tr></thead><tbody>';
-    if (!keys.length) html += '<tr><td colspan="2" style="color:#64748b">(keine Einträge)</td></tr>';
-    keys.forEach(function(k){ html += '<tr><td>'+k+'</td><td>'+esc(nodeNames[k])+'</td></tr>'; });
-    document.getElementById('nodeNamesTable').innerHTML = html + '</tbody></table>';
-  }
-  function saveNodeName() {
-    var id = document.getElementById('nodeId').value.trim();
-    var name = document.getElementById('nodeName').value.trim();
-    var n = parseInt(id, 10);
-    if (!id || isNaN(n) || n<0 || n>255) { alert('Node ID 0–255 erforderlich.'); return; }
-    fetch('/api/node-name', {
-      method: 'POST',
-      headers: {'Content-Type':'application/x-www-form-urlencoded'},
-      body: 'id='+encodeURIComponent(n)+'&name='+encodeURIComponent(name)
-    }).then(function(r){ return r.json(); })
-      .then(function(r){
-        if (!r.ok) { alert('Fehler: '+(r.error||'?')); return; }
-        if (name) nodeNames[n]=name; else delete nodeNames[n];
-        renderNodeNamesTable();
+      .then(function(d){
+        nodeNames = d || {};
         if (currentTab === 'sensors') renderSensorPanel();
       })
-      .catch(function(e){ alert('Fehler: '+e); });
+      .catch(function(e){ console.log('node names failed', e); });
+  }
+
+  function setNodesTemplateStatus(msg, isError) {
+    var el = document.getElementById('nodesTemplateStatus');
+    if (!el) return;
+    el.textContent = msg || '';
+    el.style.color = isError ? '#b91c1c' : '#475569';
+  }
+
+  function loadNodesTemplateEditor() {
+    var ta = document.getElementById('nodesTemplateEditor');
+    if (!ta) return;
+    setNodesTemplateStatus('Lade nodes.json ...', false);
+    fetch('/api/nodes-template')
+      .then(function(r){
+        return r.text().then(function(t){ return { ok: r.ok, text: t }; });
+      })
+      .then(function(res){
+        if (!res.ok) {
+          var err = 'laden fehlgeschlagen';
+          try {
+            var e = JSON.parse(res.text || '{}');
+            err = e.error || err;
+          } catch (_) {}
+          throw new Error(err);
+        }
+        ta.value = res.text || '{}\n';
+        setNodesTemplateStatus('nodes.json geladen.', false);
+      })
+      .catch(function(e){
+        setNodesTemplateStatus('Fehler: ' + e.message, true);
+      });
+  }
+
+  function saveNodesTemplateEditor() {
+    var ta = document.getElementById('nodesTemplateEditor');
+    if (!ta) return;
+    var raw = ta.value || '';
+    try {
+      JSON.parse(raw);
+    } catch (e) {
+      setNodesTemplateStatus('JSON Syntaxfehler: ' + e.message, true);
+      return;
+    }
+    setNodesTemplateStatus('Speichere nodes.json ...', false);
+    fetch('/api/nodes-template-save', {
+      method: 'POST',
+      headers: {'Content-Type':'application/x-www-form-urlencoded'},
+      body: 'json=' + encodeURIComponent(raw)
+    }).then(function(r){
+      return r.json().then(function(d){
+        return { ok: r.ok, data: d || {} };
+      });
+    }).then(function(res){
+      if (!res.ok || !res.data.ok) {
+        throw new Error((res.data && res.data.error) ? res.data.error : 'save failed');
+      }
+      setNodesTemplateStatus('Gespeichert. Template neu geladen (created=' + (res.data.created || 0) + ', marked=' + (res.data.marked || 0) + ').', false);
+      loadNodeNames();
+      loadSensorState();
+      loadNodesTemplateEditor();
+    }).catch(function(e){
+      setNodesTemplateStatus('Speichern fehlgeschlagen: ' + e.message, true);
+    });
   }
 
   // ── System actions ────────────────────────────────────────────────
@@ -713,6 +819,7 @@ const char index_html[] PROGMEM = R"=====(
     startEvents();
     loadWebSettings();
     loadNodeNames();
+    loadNodesTemplateEditor();
     setLogLevel('info');
   }
   </script>
@@ -738,6 +845,7 @@ const char index_html[] PROGMEM = R"=====(
     <div class="info-chip"><span class="k">Current Time</span><span class="v" id="infoCurrentTimeVal"></span></div>
     <div class="info-chip"><span class="k">Uptime</span><span class="v" id="infoUptimeVal"></span></div>
     <div class="info-chip"><span class="k">Build</span><span class="v" id="infoBuildVal"></span></div>
+    <div class="info-chip"><span class="k">RSSI</span><span class="v" id="infoRssiVal"></span></div>
   </div>
 
   <!-- ── Messages ─────────────────────────────────────── -->
@@ -768,6 +876,9 @@ const char index_html[] PROGMEM = R"=====(
 
   <!-- ── Sensors ──────────────────────────────────────── -->
   <div id="page-sensors" class="page">
+    <div class="action-row" style="margin-bottom:8px">
+      <button class="btn btn-secondary" onclick="reloadNodesTemplate()">nodes.json neu laden</button>
+    </div>
     <div id="sensorPanel" class="sensor-grid">
       <p class="empty-hint">Noch keine SET-Nachrichten empfangen.</p>
     </div>
@@ -834,16 +945,37 @@ const char index_html[] PROGMEM = R"=====(
         </span>
       </label>
       <div id="wifiAuthFailBackoffThresholdHint" style="color:#475569">AUTH_FAIL Schwellwert: 5</div>
+      <label>WiFi TX-Power
+        <span class="inline-field">
+          <select id="wifiTxPowerSelect" onchange="saveWifiTxPower()" style="width:210px">
+            <option value="78">19.5 dBm (max, Default)</option>
+            <option value="76">19 dBm</option>
+            <option value="74">18.5 dBm</option>
+            <option value="68">17 dBm</option>
+            <option value="60">15 dBm</option>
+            <option value="52">13 dBm</option>
+            <option value="44">11 dBm</option>
+            <option value="34">8.5 dBm</option>
+            <option value="28">7 dBm</option>
+            <option value="20">5 dBm</option>
+            <option value="8">2 dBm</option>
+            <option value="-4">-1 dBm (min)</option>
+          </select>
+        </span>
+      </label>
+      <div id="wifiTxPowerHint" style="color:#475569">Radio meldet: 19.5 dBm</div>
+      <p style="margin:0 0 8px 0;color:#475569">Weniger TX-Power = kleinere Stromspitzen (Brownout-Gegenmassnahme). Bei RSSI besser als -60 dBm reichen 11 dBm.</p>
     </div>
     <div id="debugCompiledHint" style="color:#b45309;margin-bottom:8px"></div>
 
-    <h2 class="section-title">Node-Namen</h2>
-    <div class="form-row">
-      <input id="nodeId"   type="text" placeholder="ID (0-255)" style="width:100px">
-      <input id="nodeName" type="text" placeholder="Name (z.B. Wohnzimmer)" style="width:210px">
-      <button onclick="saveNodeName()">Speichern</button>
+    <h2 class="section-title">nodes.json Editor</h2>
+    <p style="margin:0 0 8px 0;color:#475569">Schema: pro Node optional <strong>name</strong>, Sensoren unter <strong>sensors</strong> mit <strong>type</strong> und optional <strong>label</strong>.</p>
+    <textarea id="nodesTemplateEditor" class="nodes-json-editor" spellcheck="false" placeholder="{\n  &quot;2&quot;: {\n    &quot;name&quot;: &quot;Kueche&quot;,\n    &quot;sensors&quot;: {\n      &quot;1&quot;: { &quot;type&quot;: &quot;V_STATUS&quot;, &quot;label&quot;: &quot;Licht links&quot; }\n    }\n  }\n}"></textarea>
+    <div class="action-row" style="margin-top:8px">
+      <button class="btn btn-secondary" onclick="loadNodesTemplateEditor()">Neu laden</button>
+      <button class="btn" onclick="saveNodesTemplateEditor()">Validieren &amp; Speichern</button>
     </div>
-    <div id="nodeNamesTable"></div>
+    <div id="nodesTemplateStatus" style="color:#475569;margin-top:6px"></div>
   </div>
 
   <!-- ── Debug ────────────────────────────────────────── -->

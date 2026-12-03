@@ -14,7 +14,25 @@
 #define TELNET
 #define TELNET_PORT         23
 #define NTP
-#define PUSHOVER
+
+// Notification backend — enable exactly ONE.
+// #define PUSHOVER          // Pushover.net (needs _token/_user in credentials.h)
+#define NTFY                 // ntfy over HTTPS
+#ifdef NTFY
+  #define NTFY_HOST  "mbx.uber.space"  // ntfy server host
+  #define NTFY_TOPIC "ntfy"            // topic -> POST https://<host>/<topic>
+  // #define NTFY_AUTH_TOKEN "tk_xxx"  // only if the topic requires auth; prefer credentials.h
+#endif
+
+// MQTT status/alert channel (dedicated client + Last-Will). Requires the MQTT
+// gateway (WITH_MQTT in main.cpp); reuses MY_CONTROLLER_IP_ADDRESS / MY_PORT.
+// Publishes: <topic>/status = online|offline (retained, LWT), <topic>/alert = text.
+#define MQTT_STATUS
+#ifdef MQTT_STATUS
+  #define MQTT_STATUS_CLIENT_ID "GatewayESP32-status"
+  #define MQTT_STATUS_TOPIC     "smarthome/GatewayESP32"
+  #define MQTT_TELEMETRY_INTERVAL_MS 300000UL  // 5 min
+#endif
 // Optional external heartbeat target (for server-side monitoring)
 #define EXTERNAL_HEARTBEAT_URL "http://192.168.2.222:18080/mysensors/heartbeat"
 #define EXTERNAL_HEARTBEAT_INTERVAL_MS 60000UL
@@ -38,6 +56,14 @@
 
 // On weak links, disabling modem sleep often reduces beacon timeout events.
 #define WIFI_DISABLE_POWERSAVE 1
+
+// WiFi TX power in quarter-dBm, i.e. the raw wifi_power_t values (78 = 19.5 dBm
+// default/max, 44 = 11 dBm, 20 = 5 dBm). Lowering it cuts the peak supply current
+// draw, which matters on a marginal 3V3 rail (brownout resets). On a strong link
+// (RSSI better than about -60 dBm) 11 dBm still connects reliably.
+// This is only the boot default; the Settings tab overrides it at runtime and
+// persists the choice to SPIFFS.
+#define CFG_WIFI_TX_POWER_QDBM 78
 
 // Static IP (comment out WITH_STATIC_IP to fall back to DHCP).
 // DNS1 must be a real resolver because the NTP_SERVER entries are hostnames.

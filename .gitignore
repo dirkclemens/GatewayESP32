@@ -10,3 +10,4 @@ flash_contents4MB.bin
 mask-icon.pxd
 svg2base64.py
 otaupload.sh
+.aider*

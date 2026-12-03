@@ -114,10 +114,11 @@ main { padding-top: calc(var(--nav-h) + 10px); }
 /* ── Sensor cards ────────────────────────────────────────────────────── */
 .sensor-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(295px, 1fr));
     gap: 12px;
 }
 .node-card {
+    min-width: 295px;
     position: relative;
     background: var(--surface);
     border: 1px solid var(--border);
@@ -130,6 +131,8 @@ main { padding-top: calc(var(--nav-h) + 10px); }
     color: #fff;
     padding: 8px 12px;
     display: flex; align-items: center; gap: 8px;
+    border-top-left-radius: var(--radius);
+    border-top-right-radius: var(--radius);
 }
 .node-id-badge {
     background: rgba(255,255,255,.25);
@@ -205,6 +208,28 @@ main { padding-top: calc(var(--nav-h) + 10px); }
 .sensor-row:last-child { border-bottom: none; }
 .s-sid { color: var(--muted); font-size: 11px; min-width: 18px; font-family: monospace; }
 .s-type { color: var(--muted); font-size: 11px; flex: 1; min-width: 60px; }
+.s-label {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 6px;
+    border-radius: 999px;
+    border: 1px solid #cbd5e1;
+    background: #f8fafc;
+    color: #334155;
+    font-size: 11px;
+    font-weight: 600;
+}
+.sensor-badge-new {
+    display: inline-block;
+    font-size: 10px;
+    line-height: 1;
+    color: #fff;
+    background: #ef4444;
+    border-radius: 999px;
+    padding: 2px 6px;
+    text-transform: uppercase;
+    font-weight: 700;
+}
 .s-val { font-weight: 600; font-family: monospace; color: var(--text); }
 .s-time { color: var(--muted); font-size: 11px; margin-left: auto; white-space: nowrap; }
 .sensor-row-switch .s-val { min-width: 28px; text-align: center; }
@@ -392,17 +417,24 @@ input[type=text]:focus { outline: 2px solid var(--primary); border-color: var(--
     display: block;
 }
 
-/* ── Node names table ────────────────────────────────────────────────── */
-.nodes-table {
-    width: 100%; max-width: 400px;
-    border-collapse: collapse;
-    background: var(--surface);
+.nodes-json-editor {
+    width: min(100%, 960px);
+    min-height: 340px;
+    padding: 10px 12px;
     border: 1px solid var(--border);
-    border-radius: var(--radius);
-    overflow: hidden;
+    border-radius: 8px;
+    background: #0f172a;
+    color: #e2e8f0;
+    font-family: 'Courier New', monospace;
+    font-size: 12px;
+    line-height: 1.45;
+    resize: vertical;
 }
-.nodes-table th, .nodes-table td { padding: 6px 12px; border-bottom: 1px solid var(--border); text-align: left; }
-.nodes-table th { font-weight: 600; font-size: 12px; color: var(--muted); background: #f8fafc; }
+
+.nodes-json-editor:focus {
+    outline: 2px solid var(--primary);
+    border-color: var(--primary);
+}
 
 /* ── Responsive ──────────────────────────────────────────────────────── */
 @media (min-width: 640px) {
