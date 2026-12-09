@@ -23,25 +23,40 @@ Die Web-Oberfläche ist über `http://<gateway-ip>/` erreichbar und enthält fü
 | **📨 Messages** | Live-Tabelle der letzten 30 MySensors-Nachrichten (Zeit, Node, Sensor, Cmd, Typ, Payload) |
 | **📊 Sensors** | Pro-Node-Karten mit dem letzten empfangenen Wert (`C_SET`) je Sensor inkl. Zeitstempel, `V_STATUS`-Switches und Node-Context-Menü für Internal-Kommandos |
 | **ℹ️ Info** | Gateway-Statistiken (Heap, RSSI, Rx/Tx-Zähler) + Aktionen: Reboot, Reconnect, Bootlog, Log löschen |
-| **⚙️ Settings** | Laufzeit-Einstellungen (Intervall, Debug, Live-Updates, Telnet, OTA-Fenster) und Node-Namen-Verwaltung |
+| **⚙️ Settings** | Laufzeit-Einstellungen (Intervall, Debug, Live-Updates, Telnet, OTA-Fenster, WLAN-TX-Power, nRF24-PA-Level) und Node-Namen-Verwaltung (`nodes.json`) |
 | **🔧 Debug** | Telemetrie-Badges, Heap/Frag-Chart, Log-Level-Filter, Debug- und Indicator-Log, LED-Status |
 
 ### Screenshots
 
-#### 📨 Messages
-![Messages Tab](screenshots/messages.png)
+Zum Vergrößern auf ein Bild klicken.
 
-#### 📊 Sensors
-![Sensors Tab](screenshots/sensors.png)
-
-#### ℹ️ Info
-![Info Tab](screenshots/info.png)
-
-#### ⚙️ Settings
-![Settings Tab](screenshots/nodes.png)
-
-#### 🔧 Debug
-![Debug Tab](screenshots/debug.png)
+<table>
+  <tr>
+    <td align="center" valign="top" width="33%">
+      <a href="screenshots/messages.png"><img src="screenshots/messages.png" width="280" alt="📨 Messages"></a><br>
+      <sub>📨 Messages</sub>
+    </td>
+    <td align="center" valign="top" width="33%">
+      <a href="screenshots/sensors.png"><img src="screenshots/sensors.png" width="280" alt="📊 Sensors"></a><br>
+      <sub>📊 Sensors</sub>
+    </td>
+    <td align="center" valign="top" width="33%">
+      <a href="screenshots/info.png"><img src="screenshots/info.png" width="280" alt="ℹ️ Info"></a><br>
+      <sub>ℹ️ Info</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" valign="top" width="33%">
+      <a href="screenshots/settings.png"><img src="screenshots/settings.png" width="280" alt="⚙️ Settings"></a><br>
+      <sub>⚙️ Settings</sub>
+    </td>
+    <td align="center" valign="top" width="33%">
+      <a href="screenshots/debug.png"><img src="screenshots/debug.png" width="280" alt="🔧 Debug"></a><br>
+      <sub>🔧 Debug</sub>
+    </td>
+    <td></td>
+  </tr>
+</table>
 
 ### Sensor-Tab
 

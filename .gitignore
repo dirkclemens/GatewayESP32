@@ -11,3 +11,4 @@ mask-icon.pxd
 svg2base64.py
 otaupload.sh
 .aider*
+.DS_Store
