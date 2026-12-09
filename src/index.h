@@ -40,7 +40,7 @@ const char index_html[] PROGMEM = R"=====(
   var maxLogLines = 20, maxTelemetryPoints = 60;
   var logLevel = 'info', currentTab = 'messages';
   var intervalChoices = [1,2,5,10,15,20,30,45,60];
-  var webSettings = { debugCompiled: true, debugEnabled: false, liveUiEnabled: true, telnetEnabled: false, otaEnabled: false, otaWindowSec: 0, intervalSec: 1, wifiBssidLocked: false, wifiBssid: '', bootlogMax: 200, wifiAuthFailBackoffSec: 60, wifiAuthFailBackoffThreshold: 5, wifiTxPowerQdBm: 78, wifiTxPowerActualQdBm: 78 };
+  var webSettings = { debugCompiled: true, debugEnabled: false, liveUiEnabled: true, telnetEnabled: false, otaEnabled: false, otaWindowSec: 0, intervalSec: 1, wifiBssidLocked: false, wifiBssid: '', bootlogMax: 200, wifiAuthFailBackoffSec: 60, wifiAuthFailBackoffThreshold: 5, wifiTxPowerQdBm: 78, wifiTxPowerActualQdBm: 78, rf24PaLevel: 2, rf24PaLevelActual: -1 };
   var sseConnected = false;
   var mqttConnected = null;
 
@@ -225,6 +225,21 @@ const char index_html[] PROGMEM = R"=====(
     if (txPowerHint) {
       txPowerHint.textContent = 'Radio meldet: ' + qdbmToText(webSettings.wifiTxPowerActualQdBm);
     }
+    var paSelect = document.getElementById('rf24PaLevelSelect');
+    if (paSelect) {
+      paSelect.value = String(webSettings.rf24PaLevel);
+    }
+    var paHint = document.getElementById('rf24PaLevelHint');
+    if (paHint) {
+      paHint.textContent = 'nRF24 meldet: ' + paLevelToText(webSettings.rf24PaLevelActual);
+    }
+  }
+
+  function paLevelToText(level) {
+    var names = ['MIN', 'LOW', 'HIGH', 'MAX'];
+    var l = parseInt(level, 10);
+    if (!isFinite(l) || l < 0 || l > 3) return 'noch nicht gelesen';
+    return names[l];
   }
 
   function qdbmToText(qdbm) {
@@ -343,6 +358,18 @@ const char index_html[] PROGMEM = R"=====(
       .catch(function(e){
         alert('AUTH_FAIL-Backoff konnte nicht gespeichert werden (5..300s).');
         console.log('auth fail backoff update failed', e);
+        applyWebSettings();
+      });
+  }
+
+  function saveRf24PaLevel() {
+    var el = document.getElementById('rf24PaLevelSelect');
+    if (!el) return;
+    postWebSettings('rf24PaLevel=' + encodeURIComponent(el.value))
+      .then(function(){ setTimeout(loadWebSettings, 1500); })
+      .catch(function(e){
+        alert('nRF24 PA-Level konnte nicht gesetzt werden.');
+        console.log('rf24 pa level update failed', e);
         applyWebSettings();
       });
   }
@@ -965,6 +992,18 @@ const char index_html[] PROGMEM = R"=====(
       </label>
       <div id="wifiTxPowerHint" style="color:#475569">Radio meldet: 19.5 dBm</div>
       <p style="margin:0 0 8px 0;color:#475569">Weniger TX-Power = kleinere Stromspitzen (Brownout-Gegenmassnahme). Bei RSSI besser als -60 dBm reichen 11 dBm.</p>
+      <label>nRF24 PA-Level (Funk zu den Nodes)
+        <span class="inline-field">
+          <select id="rf24PaLevelSelect" onchange="saveRf24PaLevel()" style="width:210px">
+            <option value="3">MAX</option>
+            <option value="2">HIGH (Default)</option>
+            <option value="1">LOW</option>
+            <option value="0">MIN</option>
+          </select>
+        </span>
+      </label>
+      <div id="rf24PaLevelHint" style="color:#475569">nRF24 meldet: noch nicht gelesen</div>
+      <p style="margin:0 0 8px 0;color:#475569">Wirkt sofort und bleibt gespeichert. Die Repeater senden mit MAX; ein schwächeres Gateway hören entfernte Nodes schlechter (OTA langsam). MAX braucht mehr Strom: bei Resets/Funkaussetzern zurück auf HIGH.</p>
     </div>
     <div id="debugCompiledHint" style="color:#b45309;margin-bottom:8px"></div>
 

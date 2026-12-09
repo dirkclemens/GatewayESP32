@@ -24,7 +24,8 @@
 
 // Enables and select radio type (if attached)
 #define MY_RADIO_RF24
-#define RF24_PA_LEVEL RF24_PA_MAX
+// PA level: runtime-configurable, see gRf24PaLevel below (MY_RF24_PA_LEVEL is
+// mapped to that variable right before #include <MySensors.h>).
 
 #include "./../../credentials.h"
 
@@ -168,6 +169,21 @@ boolean alertSent = false;
 // BSSID, or NULL (= any AP of the SSID) when no lock is set or the fallback is active.
 const uint8_t *getWifiConnectBssid();
 #define MY_WIFI_BSSID getWifiConnectBssid()
+
+////////////////////////////////////////////////////////////////////////
+// nRF24 PA level, runtime-configurable from the Settings tab and persisted in
+// SPIFFS (/rf24_pa_level.txt, loaded in before(), i.e. ahead of the radio init).
+// MySensors builds RF24_RF_SETUP from MY_RF24_PA_LEVEL and uses it twice: for the
+// radio init and for the transport sanity check every 15 min, which compares the
+// RF_SETUP register with RF24_RF_SETUP and re-initialises the transport on a
+// mismatch. A runtime change via the register alone would therefore be undone
+// (with a transport restart) at the next check. Mapping the macro to a variable
+// keeps init, sanity check and runtime changes consistent.
+// History: until 12/2026 this file had "#define RF24_PA_LEVEL RF24_PA_MAX" -- the
+// wrong macro name, so it had no effect and the gateway ran with the library
+// default PA_HIGH. That is kept as the default here.
+extern uint8_t gRf24PaLevel;
+#define MY_RF24_PA_LEVEL (gRf24PaLevel)
 
 ////////////////////////////////////////////////////////////////////////
 // includes
@@ -1673,6 +1689,7 @@ static const char *WIFI_REPEATER_BSSID_FILE = "/wifi_repeater_bssid.txt";
 static const char *WIFI_AUTHFAIL_BACKOFF_FILE = "/wifi_authfail_backoff_ms.txt";
 static const char *WIFI_AUTHFAIL_BACKOFF_THRESHOLD_FILE = "/wifi_authfail_backoff_threshold.txt";
 static const char *WIFI_TX_POWER_FILE = "/wifi_tx_power.txt";
+static const char *RF24_PA_LEVEL_FILE = "/rf24_pa_level.txt";
 static const uint32_t WIFI_AUTHFAIL_BACKOFF_MIN_MS = 5000U;
 static const uint32_t WIFI_AUTHFAIL_BACKOFF_MAX_MS = 300000U;
 static const uint32_t WIFI_AUTHFAIL_BACKOFF_THRESHOLD_MIN = 2U;
@@ -1975,6 +1992,93 @@ static void loadWifiTxPowerFromStorage()
 				  "[WiFi] invalid stored TX power ignored: %s (allowed -4,8,20,28,34,44,52,60,68,74,76,78)",
 				  buf);
 	}
+}
+
+//=====================================================================
+// nRF24 PA level (see the MY_RF24_PA_LEVEL mapping above #include <MySensors.h>)
+// The web task (core 0) only stores a request; the register is written on core 1,
+// which owns the radio/SPI, in applyPendingRf24PaLevel().
+uint8_t gRf24PaLevel = RF24_PA_HIGH;                 // library default = behaviour until 12/2026
+static volatile int16_t gRf24PaLevelPending = -1;    // requested level, -1 = none
+static volatile int16_t gRf24PaLevelActual = -1;     // read back from RF_SETUP, -1 = unknown
+
+static bool isValidRf24PaLevel(int32_t level)
+{
+	return level >= RF24_PA_MIN && level <= RF24_PA_MAX;
+}
+
+static const char *rf24PaLevelName(int32_t level)
+{
+	switch (level) {
+	case RF24_PA_MIN: return "MIN";
+	case RF24_PA_LOW: return "LOW";
+	case RF24_PA_HIGH: return "HIGH";
+	case RF24_PA_MAX: return "MAX";
+	default: return "?";
+	}
+}
+
+static void loadRf24PaLevelFromStorage()
+{
+	char buf[8] = {'\0'};
+	if (!readTextFile(RF24_PA_LEVEL_FILE, buf, sizeof(buf))) {
+		return;
+	}
+	char *endp = nullptr;
+	const long v = strtol(buf, &endp, 10);
+	if (endp == buf || !isValidRf24PaLevel(v)) {
+		dbgprintf(ico_warning, "[RF24] invalid stored PA level ignored: %s (allowed 0..3)", buf);
+		return;
+	}
+	gRf24PaLevel = static_cast<uint8_t>(v);
+	dbgprintf(ico_info, "[RF24] PA level %s loaded from storage", rf24PaLevelName(v));
+}
+
+// Core 1 only (radio/SPI owner): applies a pending request and refreshes the
+// read-back value. Changing only the PA bits keeps RF_SETUP == RF24_RF_SETUP,
+// because RF24_RF_SETUP is computed from gRf24PaLevel.
+static void applyPendingRf24PaLevel()
+{
+	const int16_t pending = gRf24PaLevelPending;
+	if (pending >= 0) {
+		gRf24PaLevelPending = -1;
+		gRf24PaLevel = static_cast<uint8_t>(pending);
+		RF24_setTxPowerLevel(gRf24PaLevel);
+		gRf24PaLevelActual = -1;
+	}
+	if (gRf24PaLevelActual < 0) {
+		gRf24PaLevelActual = (RF24_readByteRegister(RF24_REG_RF_SETUP) >> 1) & 3;
+		if (pending >= 0) {
+			dbgprintf(ico_info, "[RF24] PA level set to %s, radio reports %s",
+					  rf24PaLevelName(pending), rf24PaLevelName(gRf24PaLevelActual));
+		}
+	}
+}
+
+int32_t getRf24PaLevel()
+{
+	const int16_t pending = gRf24PaLevelPending;
+	return pending >= 0 ? pending : gRf24PaLevel;
+}
+
+int32_t getRf24PaLevelActual()
+{
+	return gRf24PaLevelActual;
+}
+
+// Called from the web task: validate, persist, hand over to core 1.
+bool setRf24PaLevel(int32_t level)
+{
+	if (!isValidRf24PaLevel(level)) {
+		return false;
+	}
+	char buf[8] = {'\0'};
+	snprintf(buf, sizeof(buf), "%d", static_cast<int>(level));
+	if (!writeTextFile(RF24_PA_LEVEL_FILE, buf)) {
+		return false;
+	}
+	gRf24PaLevelPending = static_cast<int16_t>(level);
+	return true;
 }
 
 int32_t getWifiTxPowerQdBm()
@@ -2681,6 +2785,9 @@ void before()
 	gatewayFsBegin();
 	loadWifiTxPowerFromStorage();
 	applyWifiTxPowerToRadio();
+	// The radio is initialised after before() with RF24_RF_SETUP, which reads
+	// gRf24PaLevel -- so the persisted PA level is in effect from the first packet.
+	loadRf24PaLevelFromStorage();
 	// The BSSID lock must be known before MySensors' first WiFi.begin() (which
 	// happens between before() and setup()), see getWifiConnectBssid().
 	loadWifiRepeaterBssidFromStorage();
@@ -3294,6 +3401,7 @@ static void loopSystemCore()
 static void loopMySensorsCore()
 {
 	beatMySensorsTask();
+	applyPendingRf24PaLevel();
 
 #ifdef WWW
 	const bool webDebugOn = isWebDebugEnabled();

@@ -24,6 +24,9 @@ bool setWifiAuthFailBackoffThreshold(uint32_t threshold);
 int32_t getWifiTxPowerQdBm();
 int32_t getWifiTxPowerActualQdBm();
 bool setWifiTxPowerQdBm(int32_t qdbm);
+int32_t getRf24PaLevel();          // 0=MIN 1=LOW 2=HIGH 3=MAX (requested/configured)
+int32_t getRf24PaLevelActual();    // read back from the radio, -1 = not yet known
+bool setRf24PaLevel(int32_t level);
 bool setWifiRepeaterBssid(const String &bssid);
 const char *getWifiRepeaterBssid();
 bool isWifiRepeaterBssidLocked();

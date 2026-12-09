@@ -1029,7 +1029,8 @@ static void buildWebSettingsJson(char *out, size_t outSize, bool withOk)
 			 "\"otaEnabled\":%s,\"otaWindowSec\":%lu,\"intervalSec\":%lu,"
 			 "\"wifiBssidLocked\":%s,\"wifiBssid\":\"%s\",\"bootlogMax\":%lu,"
 			 "\"wifiAuthFailBackoffSec\":%lu,\"wifiAuthFailBackoffThreshold\":%lu,"
-			 "\"wifiTxPowerQdBm\":%d,\"wifiTxPowerActualQdBm\":%d}",
+			 "\"wifiTxPowerQdBm\":%d,\"wifiTxPowerActualQdBm\":%d,"
+			 "\"rf24PaLevel\":%d,\"rf24PaLevelActual\":%d}",
 			 withOk ? "\"ok\":true," : "",
 			 isWebDebugCompiled() ? "true" : "false",
 			 isWebDebugEnabled() ? "true" : "false",
@@ -1044,7 +1045,9 @@ static void buildWebSettingsJson(char *out, size_t outSize, bool withOk)
 			 static_cast<unsigned long>(getWifiAuthFailBackoffMs() / 1000UL),
 			 static_cast<unsigned long>(getWifiAuthFailBackoffThreshold()),
 			 static_cast<int>(getWifiTxPowerQdBm()),
-			 static_cast<int>(getWifiTxPowerActualQdBm()));
+			 static_cast<int>(getWifiTxPowerActualQdBm()),
+			 static_cast<int>(getRf24PaLevel()),
+			 static_cast<int>(getRf24PaLevelActual()));
 }
 
 /*
@@ -1328,6 +1331,15 @@ void setup_WebServer()
 			const long qdbm = v.toInt();
 			if (!setWifiTxPowerQdBm(static_cast<int32_t>(qdbm))) {
 				request->send(400, "application/json", "{\"ok\":false,\"error\":\"invalid wifiTxPowerQdBm, allowed -4,8,20,28,34,44,52,60,68,74,76,78\"}");
+				return;
+			}
+		}
+		if (request->hasParam("rf24PaLevel", true)) {
+			const String v = trimCopy(request->getParam("rf24PaLevel", true)->value());
+			char *endp = nullptr;
+			const long level = strtol(v.c_str(), &endp, 10);
+			if (v.length() == 0 || *endp != '\0' || !setRf24PaLevel(static_cast<int32_t>(level))) {
+				request->send(400, "application/json", "{\"ok\":false,\"error\":\"invalid rf24PaLevel, allowed 0..3\"}");
 				return;
 			}
 		}

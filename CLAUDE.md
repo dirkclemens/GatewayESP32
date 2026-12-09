@@ -84,6 +84,7 @@ Persistent data stored in SPIFFS:
 - `/last_restart_marker.txt` — written before intentional reboots to distinguish planned vs. crash
 - `/nodes.json` — node name/label template loaded at boot
 - `/wifi_repeater_bssid.txt`, `/wifi_authfail_backoff_ms.txt` — persisted WiFi tuning
+- `/rf24_pa_level.txt` — nRF24 PA level (0=MIN … 3=MAX), set in the Settings tab
 - `/last_state.json` — pre-crash snapshot (heap, RSSI, task stack HWMs, etc.), written **once** on crash boot from RTC memory; absent during normal operation
 - `/coredump_info.txt` — IDF core dump summary (crashed task, exception cause, PC, backtrace), written once on crash boot; absent during normal operation
 
@@ -136,6 +137,10 @@ The gateway advertises itself via mDNS on startup and after every WiFi reconnect
 ## Feature Flags (src/config.h)
 
 All features are compile-time flags: `OTA`, `WWW` (web UI on port 80), `TELNET` (port 23), `NTP`, `PUSHOVER`, `WITH_STATIC_IP` (fixed station IP + DNS; comment out for DHCP), `WIFI_DISABLE_POWERSAVE`. `WITH_MQTT` is defined in `main.cpp` rather than `config.h`.
+
+### nRF24 PA Level
+
+`MY_RF24_PA_LEVEL` is mapped to the variable `gRf24PaLevel` (defined before `#include <MySensors.h>` in `main.cpp`). MySensors computes `RF24_RF_SETUP` from it for the radio init **and** for the transport sanity check every 15 min (RF_SETUP register must equal `RF24_RF_SETUP`, else the transport is re-initialised) — so a runtime change must go through the variable, never only through the register. The level is loaded from SPIFFS in `before()` (ahead of the radio init); the web task only stores a request, `applyPendingRf24PaLevel()` writes the register on core 1 (radio/SPI owner). Default HIGH: until 12/2026 the code had `#define RF24_PA_LEVEL RF24_PA_MAX` (wrong macro name, no effect), so the gateway always ran with the library default PA_HIGH while the repeater nodes use MAX.
 
 ## Hardware Pin Mapping
 
