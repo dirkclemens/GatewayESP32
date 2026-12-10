@@ -11,6 +11,7 @@
 #include "index.h"
 #include "style_css.h"
 #include "reboot.h"
+#include "node_diag.h"
 // #include "svg_gz.h"
 
 #include <ArduinoOTA.h>
@@ -105,7 +106,8 @@ static bool isSupportedInternalCommand(uint8_t type)
 		   type == 18U || // I_HEARTBEAT_REQUEST
 		   type == 19U || // I_PRESENTATION
 		   type == 20U || // I_DISCOVER_REQUEST
-		   type == 29U;   // I_SIGNAL_REPORT_REQUEST
+		   type == 28U || // I_DEBUG (nur Codes aus node_diag)
+		   type == 29U;   // I_SIGNAL_REPORT_REQUEST (nur Codes aus node_diag)
 }
 
 static bool sendBinarySwitchCommand(uint8_t nodeId, uint8_t sensorId, bool on)
@@ -1234,12 +1236,38 @@ void setup_WebServer()
 			return;
 		}
 
-		dbgprintf(ico_info,
-				  "api node-command: node=%d sensor=255 cmd=3 type=%d",
-				  node,
-				  type);
+		// Diagnose (I_DEBUG / Signal Report): nur an einzelne Nodes und nur mit
+		// freigegebenem Code. Ohne Code bedeutet Signal Report "R!" (Funkstrecke).
+		String code;
+		if (request->hasParam("code", true)) {
+			code = trimCopy(request->getParam("code", true)->value());
+		}
+		const bool isDiag = (internalType == 28U || internalType == 29U);
+		if (isDiag) {
+			if (internalType == 29U && code.length() == 0) {
+				code = "R!";
+			}
+			if (node == 0 || node == 255) {
+				request->send(400, "application/json", "{\"ok\":false,\"error\":\"diagnostics need a single node\"}");
+				return;
+			}
+			if (!nodeDiagIsAllowedCode(internalType, code.c_str())) {
+				request->send(400, "application/json", "{\"ok\":false,\"error\":\"unsupported diagnostic code\"}");
+				return;
+			}
+			// vor dem Senden: die Antwort kann sofort auf dem anderen Core eintreffen
+			nodeDiagSetPending(static_cast<uint8_t>(node), internalType, code.c_str());
+		} else {
+			code = "";
+		}
 
-		const bool sent = sendInternalNodeCommand(static_cast<uint8_t>(node), internalType);
+		dbgprintf(ico_info,
+				  "api node-command: node=%d sensor=255 cmd=3 type=%d code=%s",
+				  node,
+				  type,
+				  code.c_str());
+
+		const bool sent = sendInternalNodeCommand(static_cast<uint8_t>(node), internalType, code.c_str());
 		dbgprintf(ico_info,
 				  "api node-command send result: node=%d type=%d sent=%u",
 				  node,
@@ -1251,12 +1279,19 @@ void setup_WebServer()
 			return;
 		}
 
-		char json[128] = {'\0'};
+		char json[160] = {'\0'};
 		snprintf(json, sizeof(json),
-				 "{\"ok\":true,\"node\":%d,\"sensor\":255,\"cmd\":3,\"ack\":0,\"type\":%d}",
+				 "{\"ok\":true,\"node\":%d,\"sensor\":255,\"cmd\":3,\"ack\":0,\"type\":%d,\"code\":\"%s\"}",
 				 node,
-				 type);
+				 type,
+				 code.c_str());
 		request->send(200, "application/json", json);
+	});
+
+	server.on("/api/node-diag", HTTP_GET, [](AsyncWebServerRequest *request){
+		AsyncResponseStream *resp = request->beginResponseStream("application/json");
+		nodeDiagWriteJson(*resp);
+		request->send(resp);
 	});
 
 	server.on("/api/web-settings", HTTP_GET, [](AsyncWebServerRequest *request){

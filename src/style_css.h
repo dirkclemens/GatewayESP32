@@ -198,6 +198,19 @@ main { padding-top: calc(var(--nav-h) + 10px); }
 .node-menu-item:hover {
     background: #f1f5f9;
 }
+.node-menu-sep {
+    margin: 4px 8px 2px; padding-top: 6px;
+    border-top: 1px solid #e2e8f0;
+    color: var(--muted); font-size: 10px; text-transform: uppercase; letter-spacing: .04em;
+}
+.node-menu-code { color: var(--muted); font-family: monospace; font-size: 11px; margin-left: 4px; }
+.diag-head {
+    padding: 6px 12px 2px;
+    border-top: 1px dashed #e2e8f0;
+    color: var(--muted); font-size: 10px; text-transform: uppercase; letter-spacing: .04em;
+}
+.diag-row .s-sid { min-width: 18px; }
+.diag-row .s-val { font-weight: 500; }
 .sensor-list { padding: 2px 0; }
 .sensor-row {
     display: flex; align-items: center;

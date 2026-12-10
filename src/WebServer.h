@@ -34,7 +34,7 @@ void requestWifiBssidSteer();   // reconnect if not on the locked BSSID (handled
 void requestWifiReconnect();    // unconditional reconnect via the lock-aware path
 const char *getNodeNameById(uint8_t nodeId);
 bool sendBinaryActuatorCommand(uint8_t nodeId, uint8_t sensorId, bool on);
-bool sendInternalNodeCommand(uint8_t nodeId, uint8_t internalType);
+bool sendInternalNodeCommand(uint8_t nodeId, uint8_t internalType, const char *payload = "");
 void registerPresentedSensor(uint8_t nodeId, uint8_t sensorId);
 bool updateSensorStateCache(uint8_t nodeId,
 							uint8_t sensorId,

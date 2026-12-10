@@ -35,6 +35,7 @@ const char index_html[] PROGMEM = R"=====(
   // ── App state ─────────────────────────────────────────────────────
   var nodeNames = {};
   var sensorState = {}; // { nodeId: { sensorId: {value,time,type,template} } }
+  var nodeDiag = {};    // { nodeId: { values: {code:{v,t}}, pending: [code], routes: [[ziel,über]], routesTime } }
   var debugLines = [], indicatorLines = [];
   var telemetryHistory = [];
   var maxLogLines = 20, maxTelemetryPoints = 60;
@@ -425,6 +426,10 @@ const char index_html[] PROGMEM = R"=====(
   function handleMessage(obj) {
     Q.push(obj);
     renderMessageTable();
+    if (obj.cmd === 'C_INTERNAL' &&
+        (obj.msgtype === 'I_DEBUG' || obj.msgtype === 'I_SIGNAL_REPORT_RESPONSE')) {
+      scheduleNodeDiagRefresh(400);
+    }
     if (obj.cmd === 'C_SET' && obj.accepted === 1) {
       var nid = String(obj.sender), sid = String(obj.sensor);
       if (!sensorState[nid]) sensorState[nid] = {};
@@ -539,12 +544,14 @@ const char index_html[] PROGMEM = R"=====(
     }
   }
 
-  function sendNodeInternalCommand(nodeId, type, label) {
+  function sendNodeInternalCommand(nodeId, type, label, code) {
     closeNodeMenus();
+    var isDiag = !!code;
     fetch('/api/node-command', {
       method: 'POST',
       headers: {'Content-Type':'application/x-www-form-urlencoded'},
-      body: 'node=' + encodeURIComponent(nodeId) + '&type=' + encodeURIComponent(type)
+      body: 'node=' + encodeURIComponent(nodeId) + '&type=' + encodeURIComponent(type) +
+            (isDiag ? '&code=' + encodeURIComponent(code) : '')
     }).then(function(r){
       return r.json().then(function(d){
         return { ok: r.ok, data: d || {} };
@@ -554,12 +561,112 @@ const char index_html[] PROGMEM = R"=====(
         throw new Error((res.data && res.data.error) ? res.data.error : 'send failed');
       }
       var target = parseInt(nodeId, 10) === 255 ? 'alle Nodes (255)' : ('Node ' + nodeId);
-      appendLogLine('debug', '[CMD] ' + label + ' -> ' + target + ' (255;3;0;' + type + ';)', 'info');
+      appendLogLine('debug', '[CMD] ' + label + ' -> ' + target + ' (255;3;0;' + type + ';' + (code || '') + ')', 'info');
+      if (isDiag) {
+        // Ergebnis erscheint in der Node-Karte; kein Popup
+        scheduleNodeDiagRefresh(100);
+        setTimeout(function(){ loadNodeDiag(); }, 3000);
+        setTimeout(function(){ loadNodeDiag(); }, 8000);
+        return;
+      }
       alert('Befehl gesendet: ' + label + ' -> ' + target);
     }).catch(function(e){
       alert('Befehl fehlgeschlagen: ' + e.message);
       console.log('node command failed', e);
     });
+  }
+
+  // ── Node-Diagnose (Signal Report / I_DEBUG) ──────────────────────
+  // code -> [Internal-Typ, Bezeichnung]. I_DEBUG 'E' (EEPROM löschen) bewusst nicht.
+  var DIAG_ITEMS = [
+    ['R!', 29, 'Funkstrecke testen'],
+    ['U',  29, 'Verbindungsqualität'],
+    ['T',  29, 'Sendeleistung (dBm)'],
+    ['P',  29, 'Sendeleistung (%)'],
+    ['V',  28, 'Prozessorspannung'],
+    ['M',  28, 'Freier Speicher'],
+    ['F',  28, 'Taktfrequenz'],
+    ['R',  28, 'Routing-Tabelle']
+  ];
+
+  function diagLabel(code) {
+    for (var i = 0; i < DIAG_ITEMS.length; i++) {
+      if (DIAG_ITEMS[i][0] === code) return DIAG_ITEMS[i][2];
+    }
+    return code;
+  }
+
+  function renderNodeDiagMenuItems(id) {
+    var html = '<div class="node-menu-sep">Diagnose</div>';
+    DIAG_ITEMS.forEach(function(it){
+      html += '<button type="button" class="node-menu-item" onclick="sendNodeInternalCommand(' + id + ',' + it[1] +
+              ',\'' + it[2] + '\',\'' + it[0] + '\')">' + esc(it[2]) +
+              ' <span class="node-menu-code">' + esc(it[0]) + '</span></button>';
+    });
+    return html;
+  }
+
+  // Werte wie vom Node gemeldet. Ungültig: -256 (RSSI/dBm), -100 (Prozent).
+  function formatDiagValue(code, v) {
+    v = Number(v);
+    switch (code) {
+      case 'R!':
+        if (v <= -256) return 'Testnachricht nicht quittiert';
+        return v + ' dBm (' + Math.round((-29 - v) / 8) + ' Wdh.)';
+      case 'U':
+      case 'T': return v <= -256 ? 'keine Angabe' : v + ' dBm';
+      case 'P': return v <= -100 ? 'keine Angabe' : v + ' %';
+      case 'V': return (v / 1000).toFixed(2) + ' V';
+      case 'M': return v + ' Byte';
+      case 'F': return (v / 10).toFixed(1) + ' MHz';
+    }
+    return String(v);
+  }
+
+  function renderNodeDiag(nid) {
+    var d = nodeDiag[nid];
+    if (!d) return '';
+    var values = d.values || {};
+    var pending = d.pending || [];
+    var rows = '';
+    DIAG_ITEMS.forEach(function(it){
+      var code = it[0];
+      if (code === 'R') return;
+      var val = values[code];
+      var isPending = pending.indexOf(code) >= 0;
+      if (!val && !isPending) return;
+      var text = val ? formatDiagValue(code, val.v) : '…';
+      var time = val ? (val.t + (isPending ? ' · neu angefragt' : '')) : 'angefragt';
+      rows += '<div class="sensor-row diag-row"><span class="s-sid">' + esc(code) + '</span>' +
+              '<span class="s-type">' + esc(it[2].replace(' testen', '')) + '</span>' +
+              '<span class="s-val">' + esc(text) + '</span>' +
+              '<span class="s-time">' + esc(time) + '</span></div>';
+    });
+    if (d.routes) {
+      var list = d.routes.map(function(r){ return r[0] + '→' + r[1]; }).join(', ');
+      rows += '<div class="sensor-row diag-row"><span class="s-sid">R</span>' +
+              '<span class="s-type">Routing-Tabelle (Ziel→über)</span>' +
+              '<span class="s-val">' + esc(list || '…') + '</span>' +
+              '<span class="s-time">' + esc(d.routesTime || 'angefragt') + '</span></div>';
+    }
+    if (!rows) return '';
+    return '<div class="diag-head">Diagnose</div>' + rows;
+  }
+
+  var nodeDiagTimer = null;
+  function scheduleNodeDiagRefresh(ms) {
+    if (nodeDiagTimer) clearTimeout(nodeDiagTimer);
+    nodeDiagTimer = setTimeout(function(){ nodeDiagTimer = null; loadNodeDiag(); }, ms);
+  }
+
+  function loadNodeDiag() {
+    fetch('/api/node-diag')
+      .then(function(r){ return r.json(); })
+      .then(function(d){
+        nodeDiag = d || {};
+        if (currentTab === 'sensors') renderSensorPanel();
+      })
+      .catch(function(e){ console.log('node diag failed', e); });
   }
 
   function renderNodeCommandMenu(nodeId) {
@@ -571,7 +678,7 @@ const char index_html[] PROGMEM = R"=====(
       '<button type="button" class="node-menu-item" onclick="sendNodeInternalCommand(' + id + ',19,\'Presentation\')">Presentation</button>' +
       '<button type="button" class="node-menu-item" onclick="sendNodeInternalCommand(' + id + ',20,\'Discover\')">Discover</button>' +
       '<button type="button" class="node-menu-item" onclick="sendNodeInternalCommand(' + id + ',18,\'Heartbeat\')">Heartbeat</button>' +
-      '<button type="button" class="node-menu-item" onclick="sendNodeInternalCommand(' + id + ',29,\'Signal Report\')">Signal Report</button>' +
+      (id === 255 ? '' : renderNodeDiagMenuItems(id)) +
       '</div>' +
       '</div>';
   }
@@ -667,6 +774,7 @@ const char index_html[] PROGMEM = R"=====(
             '<span class="s-time">'+esc(s.time||'')+'</span></div>';
         }
       });
+      html += renderNodeDiag(nid);
       html += '</div></div>';
     });
     document.getElementById('sensorPanel').innerHTML = html;
@@ -843,6 +951,7 @@ const char index_html[] PROGMEM = R"=====(
   function init() {
     setTab('messages');
     loadSensorState();
+    loadNodeDiag();
     startEvents();
     loadWebSettings();
     loadNodeNames();

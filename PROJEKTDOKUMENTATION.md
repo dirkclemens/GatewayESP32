@@ -111,6 +111,9 @@ Hinweis: Secrets sind korrekt aus dem Repository ausgelagert.
   - Bootzeitstempel
 - `src/mysensors_types.h`
   - Tabellen für MySensors Command/Type/Unit-Namen
+- `src/node_diag.cpp/.h`
+  - Node-Diagnose: offene Anfrage je Node, Antworten (Signal Report, `I_DEBUG`, Routing-Tabelle)
+  - thread-sicher per `portMUX` (Schreiben aus `receive()` auf Core 1, Lesen im Webserver auf Core 0)
 
 ### 6.2 Ablauf in `setup()`
 1. MySensors-Task-Handle sichern (`gMySensorsTaskHandle = xTaskGetCurrentTaskHandle()`)
@@ -252,13 +255,19 @@ UI-Struktur (5 Tabs):
 - `POST /api/sensor-toggle`:
   - Schaltet `V_STATUS`-Sensoren (`node`, `sensor`, `state=0|1`)
 - `POST /api/node-command`:
-  - Sendet freigegebene Internal-Kommandos (`node`, `type`)
+  - Sendet freigegebene Internal-Kommandos (`node`, `type`, optional `code`)
   - Freigegebene `type`-Werte:
     - `13` (`I_REBOOT`)
     - `19` (`I_PRESENTATION`)
     - `20` (`I_DISCOVER_REQUEST`)
     - `18` (`I_HEARTBEAT_REQUEST`)
-    - `29` (`I_SIGNAL_REPORT_REQUEST`)
+    - `28` (`I_DEBUG`), `code` = `V`, `M`, `F` oder `R`
+    - `29` (`I_SIGNAL_REPORT_REQUEST`), `code` = `R!`, `U`, `T` oder `P` (ohne `code`: `R!`)
+  - `28`/`29` nur an einzelne Nodes (nicht `0`, nicht `255`); andere Codes → 400.
+    `I_DEBUG` `E` (EEPROM löschen) ist absichtlich nicht freigegeben.
+- `GET /api/node-diag`:
+  - Diagnose-Antworten je Node: `values` (Code → Wert `v`, Uhrzeit `t`), `pending`
+    (angefragt, noch keine Antwort), bei Repeatern `routes` (`[Ziel, über]`) und `routesTime`
 
 ### 8.3 Frontend-Verhalten
 - EventSource empfängt Live-Daten
@@ -268,7 +277,9 @@ UI-Struktur (5 Tabs):
 - Im Sensor-Tab:
   - Switches nur für `V_STATUS`/`V_LIGHT`
   - **keine** Switches für `V_LIGHT_LEVEL` (`S_LIGHT_LEVEL`)
-  - Node-Context-Menü je Karte (Reboot/Presentation/Discover/Heartbeat/Signal Report)
+  - Node-Context-Menü je Karte (Reboot/Presentation/Discover/Heartbeat, Bereich „Diagnose“)
+  - Diagnose-Antworten unten in der Node-Karte; neu geladen bei eingehendem `I_DEBUG`/
+    `I_SIGNAL_REPORT_RESPONSE` (SSE `messagesjson`) und 3 s bzw. 8 s nach der Anfrage
   - zusätzliche Karte `#255 Gateway / Broadcast` für Kommandos an alle Nodes
   - Context-Menü mit Viewport-Best-Fit (Flip nach oben/seitlich, Clamping und Scroll bei wenig Platz)
 
@@ -286,9 +297,38 @@ Zuordnung:
 - Presentation: `<nodeId>;255;3;0;19;`
 - Discover: `<nodeId>;255;3;0;20;`
 - Heartbeat: `<nodeId>;255;3;0;18;`
-- Signal Report: `<nodeId>;255;3;0;29;`
 
 Broadcast an alle Nodes erfolgt mit `nodeId=255`.
+
+### 8.5 Node-Diagnose (Signal Report und `I_DEBUG`)
+
+Voraussetzung im Node: `MY_SIGNAL_REPORT_ENABLED` bzw. `MY_SPECIAL_DEBUG`. Nachricht:
+`<nodeId>;255;3;0;<29|28>;<code>`.
+
+| Menüpunkt | Anfrage | Antwort / Anzeige |
+|---|---|---|
+| Funkstrecke testen | `29` `R!` | Der Node schickt eine Testnachricht an seinen Parent und meldet deren Ersatz-RSSI. Beim nRF24 gibt es kein echtes RSSI; MySensors rechnet die Zahl der Wiederholungen um (−29 dBm = 0, −104 dBm = 15). Angezeigt: `-45 dBm (2 Wdh.)`; −256 = Testnachricht nicht quittiert. |
+| Verbindungsqualität | `29` `U` | gemittelte Qualität der Verbindung zum Parent (dBm, gleiche Skala) |
+| Sendeleistung (dBm) / (%) | `29` `T` / `P` | eingestellte Sendeleistung des Nodes |
+| Prozessorspannung | `28` `V` | Versorgungsspannung am Prozessor (mV, angezeigt in V) |
+| Freier Speicher | `28` `M` | freier RAM in Byte |
+| Taktfrequenz | `28` `F` | 1/10 MHz, angezeigt in MHz |
+| Routing-Tabelle | `28` `R` | nur Repeater: je Route eine Antwort `Ziel→über` (200 ms Abstand) |
+
+Ablauf im Gateway:
+
+1. `POST /api/node-command` prüft `code` (`nodeDiagIsAllowedCode`), merkt ihn als offene
+   Anfrage (`nodeDiagSetPending`) und sendet erst dann, weil die Antwort auf Core 1 sofort
+   eintreffen kann.
+2. `receive()` übergibt `I_SIGNAL_REPORT_RESPONSE` (31) und `I_DEBUG` (28) von Nodes an
+   `recordNodeDiagMessage()`. Zwei Byte `P_CUSTOM` bei `I_DEBUG` sind ein Routing-Eintrag,
+   sonst eine Zahl.
+3. Die Antwort wird der offenen Anfrage zugeordnet; danach ist die Anfrage erledigt.
+   Routing-Einträge sammeln sich, bis die Routing-Tabelle erneut angefragt wird.
+   Antworten ohne offene Anfrage werden nicht gespeichert (sie laufen trotzdem über MQTT).
+
+Grenzen: max. 32 Nodes und 32 Routen je Repeater, nur RAM. Batterie-Nodes antworten nur im
+smartSleep-Fenster; eine Anfrage an einen schlafenden Node endet mit „send failed“.
 
 ## 9. Dateisystem (SPIFFS)
 
@@ -344,6 +384,7 @@ Regelmäßig publiziert:
 - `src/uptime.cpp/.h`: Uptime/Boottime
 - `src/config.h`: Feature-Makros, Ports, Version, NTP
 - `src/mysensors_types.h`: Mappingtabellen für MySensors
+- `src/node_diag.cpp/.h`: Node-Diagnose (Signal Report, `I_DEBUG`)
 - `src/index.h`: HTML + JS (PROGMEM)
 - `src/style_css.h`: CSS (PROGMEM)
 - `src/svg_gz.h`: komprimierte SVG-Assets

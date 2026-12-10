@@ -141,6 +141,7 @@ static uint32_t gBootLogMaxEntries = BOOTLOG_MAX_ENTRIES;
 
 #ifdef WWW
 #include "WebServer.h"
+#include "node_diag.h"
 #endif // WWW
 
 #ifdef OTA
@@ -217,7 +218,7 @@ bool sendBinaryActuatorCommand(uint8_t nodeId, uint8_t sensorId, bool on)
 	return send(cmd.set(static_cast<uint8_t>(on ? 1U : 0U)));
 }
 
-bool sendInternalNodeCommand(uint8_t nodeId, uint8_t internalType)
+bool sendInternalNodeCommand(uint8_t nodeId, uint8_t internalType, const char *payload)
 {
 	MyMessage cmd(255, V_VAR1);
 	cmd.setSender(getNodeId());
@@ -226,7 +227,7 @@ bool sendInternalNodeCommand(uint8_t nodeId, uint8_t internalType)
 	cmd.setCommand(C_INTERNAL);
 	cmd.setType(internalType);
 	cmd.setRequestEcho(false);
-	cmd.set("");
+	cmd.set(payload ? payload : "");   // z. B. "R!" (Signal Report) oder "V" (I_DEBUG)
 	return _sendRoute(cmd);
 }
 
@@ -1468,6 +1469,32 @@ void updateWebStats()
 /* 
  *
  */
+#ifdef WWW
+/**
+ * @brief Antworten auf Diagnose-Anfragen (I_SIGNAL_REPORT_RESPONSE, I_DEBUG) für die
+ * Node-Karte im Sensor-Tab merken. Routing-Tabelle: je Eintrag 2 Byte (Ziel, über).
+ */
+static void recordNodeDiagMessage(const MyMessage &message, const char *timestamp)
+{
+	const uint8_t node = message.getSender();
+	if (message.getType() == I_DEBUG && message.getPayloadType() == P_CUSTOM && message.getLength() == 2) {
+		const uint8_t *raw = static_cast<const uint8_t *>(message.getCustom());
+		nodeDiagRecordRoute(node, raw[0], raw[1], timestamp);
+		return;
+	}
+	int32_t value = 0;
+	switch (message.getPayloadType()) {
+	case P_BYTE:    value = message.getByte(); break;
+	case P_INT16:   value = message.getInt(); break;
+	case P_UINT16:  value = message.getUInt(); break;
+	case P_LONG32:  value = message.getLong(); break;
+	case P_ULONG32: value = static_cast<int32_t>(message.getULong()); break;
+	default:        return;   // Text oder unbekannt
+	}
+	nodeDiagRecordValue(node, message.getType(), value, timestamp);
+}
+#endif
+
 void receive(const MyMessage &message)
 {
 	char logbuf[128] = {'\0'};
@@ -1579,6 +1606,10 @@ void receive(const MyMessage &message)
 #endif // TELNET
 
 #ifdef WWW
+	if (message.getCommand() == C_INTERNAL && message.getSender() != GATEWAY_ADDRESS &&
+		(message.getType() == I_DEBUG || message.getType() == I_SIGNAL_REPORT_RESPONSE)) {
+		recordNodeDiagMessage(message, timestamp);
+	}
 	const bool acceptedSet = updateSensorStateCache(static_cast<uint8_t>(message.sender),
 													static_cast<uint8_t>(message.sensor),
 													msgtype,
