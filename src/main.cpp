@@ -3433,6 +3433,9 @@ static void loopMySensorsCore()
 {
 	beatMySensorsTask();
 	applyPendingRf24PaLevel();
+#ifdef WWW
+	nodeDiagLoop();   // Diagnose-Anfragen aus der Web-UI nacheinander senden (Funk nur auf Core 1)
+#endif
 
 #ifdef WWW
 	const bool webDebugOn = isWebDebugEnabled();

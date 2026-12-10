@@ -563,6 +563,27 @@ static void appendJsonEscapedToStream(AsyncResponseStream *resp, const char *tex
 	}
 }
 
+// Diagnose-Abfrage in die Warteschlange stellen und HTTP-Antwort senden.
+static void sendNodeDiagEnqueueResult(AsyncWebServerRequest *request, int node, uint8_t mask)
+{
+	if (node < 1 || node > 254) {
+		request->send(400, "application/json", "{\"ok\":false,\"error\":\"diagnostics need a single node (1-254)\"}");
+		return;
+	}
+	if (mask == 0) {
+		request->send(400, "application/json", "{\"ok\":false,\"error\":\"unsupported diagnostic code or group\"}");
+		return;
+	}
+	if (!nodeDiagEnqueue(static_cast<uint8_t>(node), mask)) {
+		request->send(503, "application/json", "{\"ok\":false,\"error\":\"diagnostic queue full\"}");
+		return;
+	}
+	dbgprintf(ico_info, "api node-diag: node=%d mask=0x%02X queued", node, mask);
+	char json[96] = {'\0'};
+	snprintf(json, sizeof(json), "{\"ok\":true,\"node\":%d,\"queued\":%u}", node, mask);
+	request->send(200, "application/json", json);
+}
+
 static void sendSensorStateJson(AsyncWebServerRequest *request)
 {
 	if (!request) {
@@ -1236,38 +1257,25 @@ void setup_WebServer()
 			return;
 		}
 
-		// Diagnose (I_DEBUG / Signal Report): nur an einzelne Nodes und nur mit
-		// freigegebenem Code. Ohne Code bedeutet Signal Report "R!" (Funkstrecke).
-		String code;
-		if (request->hasParam("code", true)) {
-			code = trimCopy(request->getParam("code", true)->value());
-		}
-		const bool isDiag = (internalType == 28U || internalType == 29U);
-		if (isDiag) {
+		// Diagnose (I_DEBUG / Signal Report) läuft über die Warteschlange in node_diag
+		// (sendet auf Core 1, nacheinander, mit Wiederholungen). Ohne Code: "R!".
+		if (internalType == 28U || internalType == 29U) {
+			String code;
+			if (request->hasParam("code", true)) {
+				code = trimCopy(request->getParam("code", true)->value());
+			}
 			if (internalType == 29U && code.length() == 0) {
 				code = "R!";
 			}
-			if (node == 0 || node == 255) {
-				request->send(400, "application/json", "{\"ok\":false,\"error\":\"diagnostics need a single node\"}");
-				return;
-			}
-			if (!nodeDiagIsAllowedCode(internalType, code.c_str())) {
-				request->send(400, "application/json", "{\"ok\":false,\"error\":\"unsupported diagnostic code\"}");
-				return;
-			}
-			// vor dem Senden: die Antwort kann sofort auf dem anderen Core eintreffen
-			nodeDiagSetPending(static_cast<uint8_t>(node), internalType, code.c_str());
-		} else {
-			code = "";
+			sendNodeDiagEnqueueResult(request, node, nodeDiagCodeMask(internalType, code.c_str()));
+			return;
 		}
-
 		dbgprintf(ico_info,
-				  "api node-command: node=%d sensor=255 cmd=3 type=%d code=%s",
+				  "api node-command: node=%d sensor=255 cmd=3 type=%d",
 				  node,
-				  type,
-				  code.c_str());
+				  type);
 
-		const bool sent = sendInternalNodeCommand(static_cast<uint8_t>(node), internalType, code.c_str());
+		const bool sent = sendInternalNodeCommand(static_cast<uint8_t>(node), internalType);
 		dbgprintf(ico_info,
 				  "api node-command send result: node=%d type=%d sent=%u",
 				  node,
@@ -1279,13 +1287,22 @@ void setup_WebServer()
 			return;
 		}
 
-		char json[160] = {'\0'};
+		char json[128] = {'\0'};
 		snprintf(json, sizeof(json),
-				 "{\"ok\":true,\"node\":%d,\"sensor\":255,\"cmd\":3,\"ack\":0,\"type\":%d,\"code\":\"%s\"}",
+				 "{\"ok\":true,\"node\":%d,\"sensor\":255,\"cmd\":3,\"ack\":0,\"type\":%d}",
 				 node,
-				 type,
-				 code.c_str());
+				 type);
 		request->send(200, "application/json", json);
+	});
+
+	server.on("/api/node-diag-run", HTTP_POST, [](AsyncWebServerRequest *request){
+		if (!request->hasParam("node", true) || !request->hasParam("group", true)) {
+			request->send(400, "application/json", "{\"ok\":false,\"error\":\"missing node or group\"}");
+			return;
+		}
+		const int node = trimCopy(request->getParam("node", true)->value()).toInt();
+		const String group = trimCopy(request->getParam("group", true)->value());
+		sendNodeDiagEnqueueResult(request, node, nodeDiagGroupMask(group.c_str()));
 	});
 
 	server.on("/api/node-diag", HTTP_GET, [](AsyncWebServerRequest *request){

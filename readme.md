@@ -89,34 +89,56 @@ Technischer Hinweis: Das Menü wird dynamisch im Viewport positioniert (Flip nac
 
 ### Node-Diagnose
 
-Wie früher in FHEM per `get` lassen sich Funk- und Prozessordaten eines
-Nodes abfragen. Der Node muss dafür mit `MY_SIGNAL_REPORT_ENABLED` (Signal Report) bzw.
-`MY_SPECIAL_DEBUG` (`I_DEBUG`) gebaut sein. Die Abfragen stehen im Context-Menü jeder
-Node-Karte unter **Diagnose**; die Antwort erscheint ohne Popup unten in der Karte, mit Uhrzeit.
+Wie früher in FHEM per `get` lassen sich Funk- und Prozessordaten eines Nodes abfragen. Der
+Node muss dafür mit `MY_SIGNAL_REPORT_ENABLED` (Signal Report) bzw. `MY_SPECIAL_DEBUG`
+(`I_DEBUG`) gebaut sein.
 
-| Menüpunkt | Anfrage | Antwort / Anzeige |
+Menü **Diagnose** in jeder Node-Karte:
+
+| Menüpunkt | fragt ab |
+|---|---|
+| Alle Werte abfragen | Funk- und Prozessorwerte (`R!`, `U`, `T`, `P`, `V`, `M`, `F`) |
+| Funkwerte (Signal Report) | `R!`, `U`, `T`, `P` (braucht `MY_SIGNAL_REPORT_ENABLED`) |
+| Prozessorwerte (Debug) | `V`, `M`, `F` (braucht `MY_SPECIAL_DEBUG`) |
+| Routing-Tabelle | `R` (braucht `MY_SPECIAL_DEBUG`, nur Repeater) |
+
+Die Ergebnisse erscheinen ohne Popup unten in der Node-Karte, mit Uhrzeit; solange noch
+abgefragt wird, steht dort „wird abgefragt“. Ein Tooltip auf jeder Zeile erklärt den Wert.
+
+| Zeile in der Karte | Anfrage | Bedeutung |
 |---|---|---|
-| Funkstrecke testen | `29` `R!` | Der Node schickt eine Testnachricht an seinen Parent und meldet deren Ersatz-RSSI. Beim nRF24 gibt es kein echtes RSSI; MySensors rechnet die Zahl der Wiederholungen um (−29 dBm = 0, −104 dBm = 15). Angezeigt: `-45 dBm (2 Wdh.)`; −256 = Testnachricht nicht quittiert. |
-| Verbindungsqualität | `29` `U` | gemittelte Qualität der Verbindung zum Parent (dBm, gleiche Skala) |
-| Sendeleistung (dBm) / (%) | `29` `T` / `P` | eingestellte Sendeleistung des Nodes |
+| Funkstrecke | `29` `R!` | Der Node schickt eine Testnachricht an seinen Parent und meldet deren Ersatz-RSSI. Das nRF24 misst kein RSSI; MySensors rechnet die Wiederholungen um (−29 dBm = 0, −104 dBm = 15). Anzeige z. B. `-45 dBm (2 Wdh.)`. |
+| Verbindungsqualität | `29` `U` | Mittelwert der Verbindung zum Parent (dBm, gleiche Skala) |
+| Sendeleistung | `29` `T` + `P` | eingestellte Sendeleistung, z. B. `0 dBm · 100 %` (PA MAX) |
 | Prozessorspannung | `28` `V` | Versorgungsspannung am Prozessor (mV, angezeigt in V) |
 | Freier Speicher | `28` `M` | freier RAM in Byte |
 | Taktfrequenz | `28` `F` | 1/10 MHz, angezeigt in MHz |
-| Routing-Tabelle | `28` `R` | nur Repeater: je Route eine Antwort `Ziel→über` (200 ms Abstand) |
+| Leitet weiter an | `28` `R` | Routing-Tabelle, nur Repeater, eigener Menüpunkt (siehe unten) |
 
-Nachrichtenformat: `<nodeId>;255;3;0;29;R!` bzw. `<nodeId>;255;3;0;28;V`.
+**Leitet weiter an (Routing-Tabelle):** Ein Repeater merkt sich, über welchen Nachbarn er
+jeden Node hinter sich erreicht. `3 direkt` heißt: Node 3 hängt unmittelbar an diesem
+Repeater. `103 über 24` heißt: Nachrichten an Node 103 gibt dieser Repeater an Repeater 24
+weiter. Nodes, die nicht über diesen Repeater laufen, erscheinen nicht. Der Repeater sendet
+je Eintrag eine Nachricht im Abstand von 200 ms; die Abfrage ist fertig, wenn 1,5 s lang
+nichts mehr kommt.
 
-- **Zuordnung:** Die Antworten (`I_SIGNAL_REPORT_RESPONSE`, `I_DEBUG`) sagen nicht, welche Größe
-  sie enthalten. Das Gateway merkt sich pro Node die zuletzt angefragte Größe und ordnet die
-  nächste Antwort ihr zu. Antworten auf Anfragen anderer Controller (z. B. per MQTT) werden
-  nicht in die Karte übernommen, erscheinen aber wie gewohnt im Nachrichten-Tab und auf MQTT.
-- **Batterie-Nodes** schlafen und empfangen nur kurz nach ihrem Bericht (smartSleep). Eine
-  Anfrage an einen schlafenden Node scheitert mit „send failed“. Sinnvoll abfragen lassen sich
-  vor allem Nodes am Netzteil und Repeater.
-- **Nicht im Menü:** `I_DEBUG` `E` löscht den MySensors-Bereich im EEPROM des Nodes und startet
-  ihn neu. Die API lehnt diesen Code ab.
-- Nur an einzelne Nodes, nicht per Broadcast (`255`). Die Werte liegen nur im RAM (max. 32 Nodes)
-  und sind nach einem Neustart des Gateways weg.
+So läuft eine Abfrage:
+
+- Das Gateway stellt die Anfragen in eine Warteschlange und sendet sie **nacheinander** aus dem
+  MySensors-Loop (Core 1): immer nur eine offene Anfrage, bis zu 3 Sendeversuche im Abstand von
+  150 ms (jeweils zusätzlich mit den automatischen nRF-Wiederholungen), dann bis zu 2,5 s
+  Warten auf die Antwort.
+- Nur so lassen sich die Antworten zuordnen: `I_SIGNAL_REPORT_RESPONSE` und `I_DEBUG` sagen
+  nicht, welche Größe sie enthalten.
+- **nicht erreichbar:** alle Sendeversuche ohne Funkquittung; die übrigen Werte dieses Nodes
+  werden dann nicht mehr angefragt. **keine Antwort:** angekommen, aber keine Antwort in
+  2,5 s (z. B. Node ohne `MY_SIGNAL_REPORT_ENABLED`/`MY_SPECIAL_DEBUG`).
+- **Batterie-Nodes** schlafen und empfangen nur kurz nach ihrem Bericht. Sinnvoll abfragen
+  lassen sich vor allem Nodes am Netzteil und Repeater.
+- **Nicht vorgesehen:** `I_DEBUG` `E` löscht den MySensors-Bereich im EEPROM des Nodes und
+  startet ihn neu. Die API lehnt diesen Code ab.
+- Nur an einzelne Nodes (1–254), nicht per Broadcast. Die Werte liegen nur im RAM (max. 32
+  Nodes) und sind nach einem Neustart des Gateways weg.
 - Ohne Gateway-UI geht dasselbe per MQTT: `mygateway1-in/<node>/255/3/0/29` mit Payload `R!`,
   Antwort auf `mygateway1-out/<node>/255/3/0/31`.
 
@@ -124,9 +146,13 @@ Nachrichtenformat: `<nodeId>;255;3;0;29;R!` bzw. `<nodeId>;255;3;0;28;V`.
 
 - `GET /api/sensor-state` liefert den Sensor-Cache für den Sensor-Tab.
 - `POST /api/sensor-toggle` schaltet `V_STATUS`-Sensoren (`node`, `sensor`, `state=0|1`).
-- `POST /api/node-command` sendet freigegebene Internal-Kommandos (`node`, `type`, für Diagnose zusätzlich `code`, z. B. `R!` oder `V`).
-- `GET /api/node-diag` liefert die gespeicherten Diagnose-Antworten je Node, z. B.
-  `{"5":{"values":{"R!":{"v":-45,"t":"07:50:12"}},"pending":["V"],"routes":[[3,3]],"routesTime":"07:53:00"}}`.
+- `POST /api/node-command` sendet freigegebene Internal-Kommandos (`node`, `type`). `type=28`/`29`
+  mit `code` (z. B. `R!`, `V`) stellt eine einzelne Diagnose-Abfrage in die Warteschlange.
+- `POST /api/node-diag-run` stellt Diagnose-Abfragen in die Warteschlange (`node`,
+  `group=all|signal|debug|routes`).
+- `GET /api/node-diag` liefert die Diagnose-Ergebnisse je Node, z. B.
+  `{"24":{"values":{"R!":{"s":1,"v":-45,"t":"08:19:42"},"U":{"s":3,"t":"08:19:45"}},"pending":["M"],"routes":{"s":1,"t":"08:20:00","list":[[3,3],[103,24]]}}}`
+  (`s`: 1 = Wert, 2 = nicht erreichbar, 3 = keine Antwort; `list`: `[Ziel, über]`).
 
 ## Konfiguration
 

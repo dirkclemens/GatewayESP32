@@ -544,14 +544,12 @@ const char index_html[] PROGMEM = R"=====(
     }
   }
 
-  function sendNodeInternalCommand(nodeId, type, label, code) {
+  function sendNodeInternalCommand(nodeId, type, label) {
     closeNodeMenus();
-    var isDiag = !!code;
     fetch('/api/node-command', {
       method: 'POST',
       headers: {'Content-Type':'application/x-www-form-urlencoded'},
-      body: 'node=' + encodeURIComponent(nodeId) + '&type=' + encodeURIComponent(type) +
-            (isDiag ? '&code=' + encodeURIComponent(code) : '')
+      body: 'node=' + encodeURIComponent(nodeId) + '&type=' + encodeURIComponent(type)
     }).then(function(r){
       return r.json().then(function(d){
         return { ok: r.ok, data: d || {} };
@@ -561,14 +559,7 @@ const char index_html[] PROGMEM = R"=====(
         throw new Error((res.data && res.data.error) ? res.data.error : 'send failed');
       }
       var target = parseInt(nodeId, 10) === 255 ? 'alle Nodes (255)' : ('Node ' + nodeId);
-      appendLogLine('debug', '[CMD] ' + label + ' -> ' + target + ' (255;3;0;' + type + ';' + (code || '') + ')', 'info');
-      if (isDiag) {
-        // Ergebnis erscheint in der Node-Karte; kein Popup
-        scheduleNodeDiagRefresh(100);
-        setTimeout(function(){ loadNodeDiag(); }, 3000);
-        setTimeout(function(){ loadNodeDiag(); }, 8000);
-        return;
-      }
+      appendLogLine('debug', '[CMD] ' + label + ' -> ' + target + ' (255;3;0;' + type + ';)', 'info');
       alert('Befehl gesendet: ' + label + ' -> ' + target);
     }).catch(function(e){
       alert('Befehl fehlgeschlagen: ' + e.message);
@@ -577,38 +568,49 @@ const char index_html[] PROGMEM = R"=====(
   }
 
   // ── Node-Diagnose (Signal Report / I_DEBUG) ──────────────────────
-  // code -> [Internal-Typ, Bezeichnung]. I_DEBUG 'E' (EEPROM löschen) bewusst nicht.
-  var DIAG_ITEMS = [
-    ['R!', 29, 'Funkstrecke testen'],
-    ['U',  29, 'Verbindungsqualität'],
-    ['T',  29, 'Sendeleistung (dBm)'],
-    ['P',  29, 'Sendeleistung (%)'],
-    ['V',  28, 'Prozessorspannung'],
-    ['M',  28, 'Freier Speicher'],
-    ['F',  28, 'Taktfrequenz'],
-    ['R',  28, 'Routing-Tabelle']
+  // Das Gateway stellt die Anfragen in eine Warteschlange und sendet sie nacheinander
+  // (mit Wiederholungen). I_DEBUG 'E' (EEPROM löschen) gibt es bewusst nicht.
+  var DIAG_GROUPS = [
+    ['all',    'Alle Werte abfragen'],
+    ['signal', 'Funkwerte (Signal Report)'],
+    ['debug',  'Prozessorwerte (Debug)'],
+    ['routes', 'Routing-Tabelle']
   ];
-
-  function diagLabel(code) {
-    for (var i = 0; i < DIAG_ITEMS.length; i++) {
-      if (DIAG_ITEMS[i][0] === code) return DIAG_ITEMS[i][2];
-    }
-    return code;
-  }
+  var DIAG_STATE_TEXT = { 2: 'nicht erreichbar', 3: 'keine Antwort' };
 
   function renderNodeDiagMenuItems(id) {
     var html = '<div class="node-menu-sep">Diagnose</div>';
-    DIAG_ITEMS.forEach(function(it){
-      html += '<button type="button" class="node-menu-item" onclick="sendNodeInternalCommand(' + id + ',' + it[1] +
-              ',\'' + it[2] + '\',\'' + it[0] + '\')">' + esc(it[2]) +
-              ' <span class="node-menu-code">' + esc(it[0]) + '</span></button>';
+    DIAG_GROUPS.forEach(function(g){
+      html += '<button type="button" class="node-menu-item" onclick="runNodeDiag(' + id + ',\'' + g[0] + '\')">' +
+              esc(g[1]) + '</button>';
     });
     return html;
   }
 
-  // Werte wie vom Node gemeldet. Ungültig: -256 (RSSI/dBm), -100 (Prozent).
-  function formatDiagValue(code, v) {
-    v = Number(v);
+  function runNodeDiag(nodeId, group) {
+    closeNodeMenus();
+    fetch('/api/node-diag-run', {
+      method: 'POST',
+      headers: {'Content-Type':'application/x-www-form-urlencoded'},
+      body: 'node=' + encodeURIComponent(nodeId) + '&group=' + encodeURIComponent(group)
+    }).then(function(r){
+      return r.json().then(function(d){ return { ok: r.ok, data: d || {} }; });
+    }).then(function(res){
+      if (!res.ok || !res.data.ok) {
+        throw new Error((res.data && res.data.error) ? res.data.error : 'failed');
+      }
+      appendLogLine('debug', '[DIAG] ' + group + ' -> Node ' + nodeId, 'info');
+      scheduleNodeDiagRefresh(300);   // Ergebnis erscheint in der Node-Karte, kein Popup
+    }).catch(function(e){
+      alert('Diagnose fehlgeschlagen: ' + e.message);
+    });
+  }
+
+  // Ein Eintrag aus /api/node-diag: {s:1,v,t} = Wert; s:2/3 = Fehler
+  function diagEntryText(code, e) {
+    if (!e) return '';
+    if (e.s !== 1) return DIAG_STATE_TEXT[e.s] || '?';
+    var v = Number(e.v);
     switch (code) {
       case 'R!':
         if (v <= -256) return 'Testnachricht nicht quittiert';
@@ -623,31 +625,60 @@ const char index_html[] PROGMEM = R"=====(
     return String(v);
   }
 
+  // Zeilen der Karte: [Codes, Bezeichnung, Hinweis]
+  var DIAG_ROWS = [
+    [['R!'], 'Funkstrecke', 'Testnachricht an den Parent. nRF24 misst kein RSSI: Ersatzwert aus den Wiederholungen, -29 dBm = 0, -104 dBm = 15 Wdh.'],
+    [['U'], 'Verbindungsqualität', 'Mittelwert der Verbindung zum Parent, gleiche Skala wie Funkstrecke'],
+    [['T', 'P'], 'Sendeleistung', 'eingestellte Sendeleistung des Nodes'],
+    [['V'], 'Prozessorspannung', 'Versorgungsspannung am Prozessor'],
+    [['M'], 'Freier Speicher', 'freier Arbeitsspeicher (RAM)'],
+    [['F'], 'Taktfrequenz', 'Prozessortakt']
+  ];
+
   function renderNodeDiag(nid) {
     var d = nodeDiag[nid];
     if (!d) return '';
     var values = d.values || {};
     var pending = d.pending || [];
     var rows = '';
-    DIAG_ITEMS.forEach(function(it){
-      var code = it[0];
-      if (code === 'R') return;
-      var val = values[code];
-      var isPending = pending.indexOf(code) >= 0;
-      if (!val && !isPending) return;
-      var text = val ? formatDiagValue(code, val.v) : '…';
-      var time = val ? (val.t + (isPending ? ' · neu angefragt' : '')) : 'angefragt';
-      rows += '<div class="sensor-row diag-row"><span class="s-sid">' + esc(code) + '</span>' +
-              '<span class="s-type">' + esc(it[2].replace(' testen', '')) + '</span>' +
+    DIAG_ROWS.forEach(function(row){
+      var codes = row[0];
+      var parts = [], time = '', isPending = false;
+      codes.forEach(function(c){
+        if (pending.indexOf(c) >= 0) isPending = true;
+        var e = values[c];
+        if (!e) return;
+        var txt = diagEntryText(c, e);
+        if (parts.indexOf(txt) < 0) parts.push(txt);
+        if (e.t > time) time = e.t;
+      });
+      if (!parts.length && !isPending) return;
+      var text = parts.length ? parts.join(' · ') : '…';
+      var t = isPending ? (parts.length ? time + ' · wird abgefragt' : 'wird abgefragt') : time;
+      rows += '<div class="sensor-row diag-row" title="' + esc(row[2]) + '">' +
+              '<span class="s-type">' + esc(row[1]) + '</span>' +
               '<span class="s-val">' + esc(text) + '</span>' +
-              '<span class="s-time">' + esc(time) + '</span></div>';
+              '<span class="s-time">' + esc(t) + '</span></div>';
     });
     if (d.routes) {
-      var list = d.routes.map(function(r){ return r[0] + '→' + r[1]; }).join(', ');
-      rows += '<div class="sensor-row diag-row"><span class="s-sid">R</span>' +
-              '<span class="s-type">Routing-Tabelle (Ziel→über)</span>' +
-              '<span class="s-val">' + esc(list || '…') + '</span>' +
-              '<span class="s-time">' + esc(d.routesTime || 'angefragt') + '</span></div>';
+      var r = d.routes;
+      var routePending = pending.indexOf('R') >= 0;
+      var text;
+      if (r.s === 2) {
+        text = 'nicht erreichbar';
+      } else if (r.list && r.list.length) {
+        // [Ziel, über]: Ziel == über -> hängt direkt an diesem Repeater
+        text = r.list.map(function(x){
+          return x[0] === x[1] ? (x[0] + ' direkt') : (x[0] + ' über ' + x[1]);
+        }).join(', ');
+      } else {
+        text = routePending ? '…' : 'keine Einträge';
+      }
+      var t = routePending ? 'wird abgefragt' : (r.t || '');
+      rows += '<div class="sensor-row diag-row" title="Nodes, die dieser Repeater weiterleitet: direkt angebunden oder über einen weiteren Repeater">' +
+              '<span class="s-type">Leitet weiter an</span>' +
+              '<span class="s-val">' + esc(text) + '</span>' +
+              '<span class="s-time">' + esc(t) + '</span></div>';
     }
     if (!rows) return '';
     return '<div class="diag-head">Diagnose</div>' + rows;
@@ -665,6 +696,11 @@ const char index_html[] PROGMEM = R"=====(
       .then(function(d){
         nodeDiag = d || {};
         if (currentTab === 'sensors') renderSensorPanel();
+        // solange etwas abgefragt wird, jede Sekunde nachladen
+        var busy = Object.keys(nodeDiag).some(function(k){
+          return nodeDiag[k].pending && nodeDiag[k].pending.length;
+        });
+        if (busy) scheduleNodeDiagRefresh(1000);
       })
       .catch(function(e){ console.log('node diag failed', e); });
   }

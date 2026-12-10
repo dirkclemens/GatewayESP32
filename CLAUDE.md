@@ -63,7 +63,7 @@ A `SemaphoreHandle_t gStatsMutex` protects shared counters (Rx/Tx stats) between
 | `src/diagnostics_ui.h/.cpp` | Builds the telemetry JSON sent to the Debug tab via SSE |
 | `src/gw_clients.h/.cpp` | IP-gateway client tracking (used when `WITH_MQTT` is not defined) |
 | `src/mysensors_types.h` | String tables for MySensors command/type codes |
-| `src/node_diag.h/.cpp` | Node diagnostics: pending Signal Report / `I_DEBUG` request per node, stores the answers for `/api/node-diag` (portMUX, written from `receive()` on core 1) |
+| `src/node_diag.h/.cpp` | Node diagnostics (Signal Report / `I_DEBUG`): the web API only queues; `nodeDiagLoop()` in the MySensors loop (core 1) sends one request at a time with retries and matches the answers from `receive()`. Results via `/api/node-diag`. Shared state behind a portMUX; never call time/log functions inside it. |
 | `src/uptime.h/.cpp` | `runtime()`, `getBootTime()` helpers |
 | `include/platform_compat.h` | ESP32-specific shims: `GATEWAY_FS` (SPIFFS), `gatewayFsBegin()`, WiFi helpers |
 | `src/index.h` | Entire web UI HTML + gzipped favicon/icon as `PROGMEM` byte arrays |
