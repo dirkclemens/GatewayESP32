@@ -321,7 +321,7 @@ Menü **Diagnose** in jeder Node-Karte:
 | Funkwerte (Signal Report) | `R!`, `U`, `T`, `P` (braucht `MY_SIGNAL_REPORT_ENABLED`) |
 | Prozessorwerte (Debug) | `V`, `M`, `F` (braucht `MY_SPECIAL_DEBUG`) |
 | Routing-Tabelle | `R` (braucht `MY_SPECIAL_DEBUG`, nur Repeater) |
-| Routing-Tabelle leeren … | `I_CHILDREN` (`14`) `C`; nur sichtbar, wenn der Node schon Routing-Einträge geliefert hat; mit Rückfrage |
+| Routing-Tabelle leeren … | `I_CHILDREN` (`10`) `C`; nur sichtbar, wenn der Node schon Routing-Einträge geliefert hat; mit Rückfrage |
 
 | Zeile in der Karte | Anfrage | Bedeutung |
 |---|---|---|
@@ -352,7 +352,7 @@ Ablauf im Gateway (`src/node_diag.cpp`):
 3. Sendeversuch ohne Funkquittung: bis zu 3 Versuche, 150 ms Abstand. Danach Status
    „nicht erreichbar“ für diesen und alle wartenden Codes des Nodes.
 4. `receive()` übergibt `I_SIGNAL_REPORT_RESPONSE` (31) und `I_DEBUG` (28) an
-   `recordNodeDiagMessage()`, `I_CHILDREN` (14) an `recordNodeClearMessage()`; passt die Antwort zur offenen Anfrage (Node und Typ), ist sie
+   `recordNodeDiagMessage()`, `I_CHILDREN` (10) an `recordNodeClearMessage()`; passt die Antwort zur offenen Anfrage (Node und Typ), ist sie
    erledigt. Sonst nach 2,5 s Status „keine Antwort“.
 5. Routing-Tabelle: Einträge werden gesammelt; fertig nach 1,5 s ohne neuen Eintrag
    (höchstens 3 s Warten auf den ersten).

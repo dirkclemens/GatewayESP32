@@ -135,7 +135,7 @@ wieder über ihn sendet.
 
 Zum Aufräumen gibt es im Diagnose-Menü **Routing-Tabelle leeren …**. Der Punkt erscheint erst,
 wenn der Node bei „Routing-Tabelle“ Einträge geliefert hat (dann ist er ein Repeater), und
-fragt vor dem Senden nach. Das Gateway sendet `I_CHILDREN` (`14`) mit `C`; der Repeater löscht
+fragt vor dem Senden nach. Das Gateway sendet `I_CHILDREN` (`10`) mit `C`; der Repeater löscht
 nur die Routing-Einträge (Node-ID und übrige Einstellungen bleiben) und antwortet mit `OK`.
 Danach liest das Gateway die Tabelle automatisch neu; sie ist dann leer oder enthält nur, was
 der Repeater seither neu gelernt hat. Die Zeile **Tabelle leeren** in der Karte zeigt das

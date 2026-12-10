@@ -16,7 +16,7 @@ constexpr uint32_t DIAG_GAP_MS = 60;            // Pause zwischen zwei Anfragen
 constexpr uint32_t DIAG_ROUTE_FIRST_MS = 3000;  // Routing: Wartezeit auf den ersten Eintrag
 constexpr uint32_t DIAG_ROUTE_QUIET_MS = 1500;  // Routing: fertig nach dieser Ruhezeit
 
-constexpr uint8_t TYPE_CHILDREN = 14;
+constexpr uint8_t TYPE_CHILDREN = 10;   // I_CHILDREN (nicht 14 = I_GATEWAY_READY)
 constexpr uint8_t TYPE_DEBUG = 28;
 constexpr uint8_t TYPE_SIGNAL_REQUEST = 29;
 constexpr uint8_t TYPE_SIGNAL_RESPONSE = 31;

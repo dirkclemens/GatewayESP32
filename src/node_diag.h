@@ -16,7 +16,7 @@
 //                       2 "T"  Sendeleistung dBm,  3 "P" Sendeleistung %
 //   I_DEBUG (28):       4 "V"  Prozessorspannung mV, 5 "M" freier RAM Byte,
 //                       6 "F"  Taktfrequenz 1/10 MHz, 7 "R" Routing-Tabelle (Repeater)
-//   I_CHILDREN (14):    8 "C"  Routing-Tabelle des Repeaters leeren (Antwort I_CHILDREN "OK").
+//   I_CHILDREN (10):    8 "C"  Routing-Tabelle des Repeaters leeren (Antwort I_CHILDREN "OK").
 //                              Nur Routing-Einträge, Node-ID und übrige Einstellungen
 //                              bleiben. Nach "OK" wird die Tabelle automatisch neu gelesen.
 //   Bewusst NICHT: I_DEBUG "E" (löscht das ganze EEPROM des Nodes und startet ihn neu).
