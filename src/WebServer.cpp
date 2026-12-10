@@ -564,7 +564,7 @@ static void appendJsonEscapedToStream(AsyncResponseStream *resp, const char *tex
 }
 
 // Diagnose-Abfrage in die Warteschlange stellen und HTTP-Antwort senden.
-static void sendNodeDiagEnqueueResult(AsyncWebServerRequest *request, int node, uint8_t mask)
+static void sendNodeDiagEnqueueResult(AsyncWebServerRequest *request, int node, uint16_t mask)
 {
 	if (node < 1 || node > 254) {
 		request->send(400, "application/json", "{\"ok\":false,\"error\":\"diagnostics need a single node (1-254)\"}");
@@ -578,7 +578,7 @@ static void sendNodeDiagEnqueueResult(AsyncWebServerRequest *request, int node, 
 		request->send(503, "application/json", "{\"ok\":false,\"error\":\"diagnostic queue full\"}");
 		return;
 	}
-	dbgprintf(ico_info, "api node-diag: node=%d mask=0x%02X queued", node, mask);
+	dbgprintf(ico_info, "api node-diag: node=%d mask=0x%03X queued", node, mask);
 	char json[96] = {'\0'};
 	snprintf(json, sizeof(json), "{\"ok\":true,\"node\":%d,\"queued\":%u}", node, mask);
 	request->send(200, "application/json", json);

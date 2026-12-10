@@ -1493,6 +1493,16 @@ static void recordNodeDiagMessage(const MyMessage &message, const char *timestam
 	}
 	nodeDiagRecordValue(node, message.getType(), value, timestamp);
 }
+
+/** I_CHILDREN "OK": Der Repeater hat seine Routing-Tabelle geleert. */
+static void recordNodeClearMessage(const MyMessage &message, const char *timestamp)
+{
+	char text[2 * MAX_PAYLOAD_SIZE + 1] = {'\0'};
+	message.getString(text);
+	if (strcmp(text, "OK") == 0) {
+		nodeDiagRecordClear(message.getSender(), timestamp);
+	}
+}
 #endif
 
 void receive(const MyMessage &message)
@@ -1609,6 +1619,10 @@ void receive(const MyMessage &message)
 	if (message.getCommand() == C_INTERNAL && message.getSender() != GATEWAY_ADDRESS &&
 		(message.getType() == I_DEBUG || message.getType() == I_SIGNAL_REPORT_RESPONSE)) {
 		recordNodeDiagMessage(message, timestamp);
+	}
+	if (message.getCommand() == C_INTERNAL && message.getSender() != GATEWAY_ADDRESS &&
+		message.getType() == I_CHILDREN) {
+		recordNodeClearMessage(message, timestamp);
 	}
 	const bool acceptedSet = updateSensorStateCache(static_cast<uint8_t>(message.sender),
 													static_cast<uint8_t>(message.sensor),

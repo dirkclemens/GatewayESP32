@@ -427,7 +427,8 @@ const char index_html[] PROGMEM = R"=====(
     Q.push(obj);
     renderMessageTable();
     if (obj.cmd === 'C_INTERNAL' &&
-        (obj.msgtype === 'I_DEBUG' || obj.msgtype === 'I_SIGNAL_REPORT_RESPONSE')) {
+        (obj.msgtype === 'I_DEBUG' || obj.msgtype === 'I_SIGNAL_REPORT_RESPONSE' ||
+         obj.msgtype === 'I_CHILDREN')) {
       scheduleNodeDiagRefresh(400);
     }
     if (obj.cmd === 'C_SET' && obj.accepted === 1) {
@@ -599,7 +600,23 @@ const char index_html[] PROGMEM = R"=====(
       html += '<button type="button" class="node-menu-item" onclick="runNodeDiag(' + id + ',\'' + g[0] + '\')">' +
               esc(g[1]) + '</button>';
     });
+    // Leeren nur anbieten, wenn der Node schon eine Routing-Tabelle geliefert hat (= Repeater)
+    var d = nodeDiag[String(id)];
+    if (d && d.routes && d.routes.s === 1 && d.routes.list && d.routes.list.length) {
+      html += '<button type="button" class="node-menu-item" onclick="clearNodeRoutes(' + id + ')">' +
+              'Routing-Tabelle leeren …</button>';
+    }
     return html;
+  }
+
+  // I_CHILDREN "C": Der Repeater löscht nur seine gelernten Wege (nicht das EEPROM).
+  // Nach der Bestätigung "OK" liest das Gateway die Tabelle automatisch neu.
+  function clearNodeRoutes(nodeId) {
+    closeNodeMenus();
+    if (!confirm('Routing-Tabelle von Node ' + nodeId + ' leeren?\n\n' +
+                 'Gelöscht werden nur die gelernten Wege. Node-ID und Einstellungen bleiben. ' +
+                 'Der Repeater lernt die Wege beim nächsten Funkverkehr neu.')) return;
+    runNodeDiag(nodeId, 'clear-routes');
   }
 
   function runNodeDiag(nodeId, group) {
@@ -696,6 +713,16 @@ const char index_html[] PROGMEM = R"=====(
               '<span class="s-val">' + esc(text) + '</span>' +
               '<span class="s-time">' + esc(t) + '</span></div>';
     }
+    if (d.clear) {
+      var clearPending = pending.indexOf('C') >= 0;
+      var ctext = clearPending ? '…' :
+                  (d.clear.s === 1 ? 'geleert' :
+                   (d.clear.s === 3 ? 'keine Antwort (kein Repeater?)' : (DIAG_STATE_TEXT[d.clear.s] || '?')));
+      rows += '<div class="sensor-row diag-row" title="Routing-Tabelle leeren (I_CHILDREN C): nur die gelernten Wege, Node-ID und Einstellungen bleiben">' +
+              '<span class="s-type">Tabelle leeren</span>' +
+              '<span class="s-val">' + esc(ctext) + '</span>' +
+              '<span class="s-time">' + esc(clearPending ? 'wird gesendet' : (d.clear.t || '')) + '</span></div>';
+    }
     if (!rows) return '';
 
     // Kopfzeile zum Auf-/Zuklappen; eingeklappt mit Uhrzeit der letzten Antwort
@@ -703,6 +730,7 @@ const char index_html[] PROGMEM = R"=====(
     var last = '';
     Object.keys(values).forEach(function(c){ if (values[c].t > last) last = values[c].t; });
     if (d.routes && d.routes.t > last) last = d.routes.t;
+    if (d.clear && d.clear.t > last) last = d.clear.t;
     var summary = pending.length ? 'wird abgefragt' : last;
     return '<div class="diag-head diag-toggle" onclick="toggleNodeDiag(' + parseInt(nid, 10) + ')" title="Diagnose ' +
            (open ? 'einklappen' : 'aufklappen') + '">' +

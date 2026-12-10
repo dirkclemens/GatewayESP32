@@ -101,6 +101,7 @@ Menü **Diagnose** in jeder Node-Karte:
 | Funkwerte (Signal Report) | `R!`, `U`, `T`, `P` (braucht `MY_SIGNAL_REPORT_ENABLED`) |
 | Prozessorwerte (Debug) | `V`, `M`, `F` (braucht `MY_SPECIAL_DEBUG`) |
 | Routing-Tabelle | `R` (braucht `MY_SPECIAL_DEBUG`, nur Repeater) |
+| Routing-Tabelle leeren … | `I_CHILDREN` `C`, nur Repeater, mit Rückfrage (siehe unten) |
 
 Die Ergebnisse erscheinen ohne Popup unten in der Node-Karte, mit Uhrzeit; solange noch
 abgefragt wird, steht dort „wird abgefragt“. Ein Tooltip auf jeder Zeile erklärt den Wert.
@@ -124,6 +125,22 @@ Repeater. `103 über 24` heißt: Nachrichten an Node 103 gibt dieser Repeater an
 weiter. Nodes, die nicht über diesen Repeater laufen, erscheinen nicht. Der Repeater sendet
 je Eintrag eine Nachricht im Abstand von 200 ms; die Abfrage ist fertig, wenn 1,5 s lang
 nichts mehr kommt.
+
+**Routing-Tabelle leeren:** Ein Repeater lernt seine Wege aus dem Funkverkehr und speichert sie
+im EEPROM. Von selbst löscht MySensors dort nie etwas. Ein Repeater, der seit Jahren läuft,
+zeigt deshalb auch Nodes, die es nicht mehr gibt, oder alte Umwege (z. B. über einen
+abgeschalteten Repeater). Das stört kaum: Der Repeater nutzt einen Eintrag nur, wenn er eine
+Nachricht an diesen Node weiterleiten soll, und ein Eintrag wird korrigiert, sobald der Node
+wieder über ihn sendet.
+
+Zum Aufräumen gibt es im Diagnose-Menü **Routing-Tabelle leeren …**. Der Punkt erscheint erst,
+wenn der Node bei „Routing-Tabelle“ Einträge geliefert hat (dann ist er ein Repeater), und
+fragt vor dem Senden nach. Das Gateway sendet `I_CHILDREN` (`14`) mit `C`; der Repeater löscht
+nur die Routing-Einträge (Node-ID und übrige Einstellungen bleiben) und antwortet mit `OK`.
+Danach liest das Gateway die Tabelle automatisch neu; sie ist dann leer oder enthält nur, was
+der Repeater seither neu gelernt hat. Die Zeile **Tabelle leeren** in der Karte zeigt das
+Ergebnis (`geleert`, `nicht erreichbar` oder `keine Antwort`). Nicht verwechseln mit
+`I_DEBUG` `E`, das das ganze EEPROM löscht und gesperrt bleibt.
 
 So läuft eine Abfrage:
 
@@ -152,10 +169,11 @@ So läuft eine Abfrage:
 - `POST /api/node-command` sendet freigegebene Internal-Kommandos (`node`, `type`). `type=28`/`29`
   mit `code` (z. B. `R!`, `V`) stellt eine einzelne Diagnose-Abfrage in die Warteschlange.
 - `POST /api/node-diag-run` stellt Diagnose-Abfragen in die Warteschlange (`node`,
-  `group=all|signal|debug|routes`).
+  `group=all|signal|debug|routes|clear-routes`).
 - `GET /api/node-diag` liefert die Diagnose-Ergebnisse je Node, z. B.
   `{"24":{"values":{"R!":{"s":1,"v":-45,"t":"08:19:42"},"U":{"s":3,"t":"08:19:45"}},"pending":["M"],"routes":{"s":1,"t":"08:20:00","list":[[3,3],[103,24]]}}}`
   (`s`: 1 = Wert, 2 = nicht erreichbar, 3 = keine Antwort; `list`: `[Ziel, über]`).
+  Nach `clear-routes` zusätzlich `"clear":{"s":1,"t":"..."}`.
 
 ## Konfiguration
 

@@ -268,11 +268,13 @@ UI-Struktur (5 Tabs):
     (Antwort `{"ok":true,"queued":<Maske>}`); nur Nodes 1–254, andere Codes → 400.
     `I_DEBUG` `E` (EEPROM löschen) ist absichtlich nicht freigegeben.
 - `POST /api/node-diag-run`:
-  - `node`, `group` = `all` (R! U T P V M F), `signal` (R! U T P), `debug` (V M F), `routes` (R)
+  - `node`, `group` = `all` (R! U T P V M F), `signal` (R! U T P), `debug` (V M F), `routes` (R),
+    `clear-routes` (C: `I_CHILDREN` `C`, danach automatisch R)
   - 503, wenn alle 32 Diagnose-Plätze belegte Abfragen haben
 - `GET /api/node-diag`:
   - je Node `values` (Code → `s` 1 Wert / 2 nicht erreichbar / 3 keine Antwort, `v`, `t`),
-    `pending` (wartend oder laufend), bei Routing-Abfragen `routes` (`s`, `t`, `list` mit `[Ziel, über]`)
+    `pending` (wartend oder laufend), bei Routing-Abfragen `routes` (`s`, `t`, `list` mit `[Ziel, über]`),
+    nach dem Leeren `clear` (`s`, `t`)
 
 ### 8.3 Frontend-Verhalten
 - EventSource empfängt Live-Daten
@@ -319,6 +321,7 @@ Menü **Diagnose** in jeder Node-Karte:
 | Funkwerte (Signal Report) | `R!`, `U`, `T`, `P` (braucht `MY_SIGNAL_REPORT_ENABLED`) |
 | Prozessorwerte (Debug) | `V`, `M`, `F` (braucht `MY_SPECIAL_DEBUG`) |
 | Routing-Tabelle | `R` (braucht `MY_SPECIAL_DEBUG`, nur Repeater) |
+| Routing-Tabelle leeren … | `I_CHILDREN` (`14`) `C`; nur sichtbar, wenn der Node schon Routing-Einträge geliefert hat; mit Rückfrage |
 
 | Zeile in der Karte | Anfrage | Bedeutung |
 |---|---|---|
@@ -333,6 +336,14 @@ Menü **Diagnose** in jeder Node-Karte:
 Routing-Tabelle: je Eintrag eine `I_DEBUG`-Nachricht mit 2 Byte `P_CUSTOM` (Ziel, über), im
 Abstand von 200 ms. `Ziel == über`: Node hängt direkt am Repeater.
 
+Routing-Tabelle leeren: MySensors lernt Routen in `transportProcessMessage()` (Eintrag
+`sender → last`, wenn `last` nicht der Parent ist), speichert sie im EEPROM und löscht sie nie
+von selbst. `I_CHILDREN` `C` ruft im Node `transportClearRoutingTable()` auf (nur
+`MY_REPEATER_FEATURE`), der Node antwortet mit `I_CHILDREN` `OK`. Das EEPROM sonst bleibt
+unberührt (anders als `I_DEBUG` `E`). Code `C` ist Bit 8 der Warteschlange (Masken deshalb
+`uint16_t`); nach `OK` setzt `nodeDiagRecordClear()` die gespeicherten Routen zurück und stellt
+`R` neu in die Warteschlange. Ohne `OK` in 2,5 s: „keine Antwort“ (z. B. kein Repeater).
+
 Ablauf im Gateway (`src/node_diag.cpp`):
 
 1. Web-API (Core 0) setzt Bits in der Warteschlange des Nodes (`nodeDiagEnqueue`), sendet nichts.
@@ -341,7 +352,7 @@ Ablauf im Gateway (`src/node_diag.cpp`):
 3. Sendeversuch ohne Funkquittung: bis zu 3 Versuche, 150 ms Abstand. Danach Status
    „nicht erreichbar“ für diesen und alle wartenden Codes des Nodes.
 4. `receive()` übergibt `I_SIGNAL_REPORT_RESPONSE` (31) und `I_DEBUG` (28) an
-   `recordNodeDiagMessage()`; passt die Antwort zur offenen Anfrage (Node und Typ), ist sie
+   `recordNodeDiagMessage()`, `I_CHILDREN` (14) an `recordNodeClearMessage()`; passt die Antwort zur offenen Anfrage (Node und Typ), ist sie
    erledigt. Sonst nach 2,5 s Status „keine Antwort“.
 5. Routing-Tabelle: Einträge werden gesammelt; fertig nach 1,5 s ohne neuen Eintrag
    (höchstens 3 s Warten auf den ersten).

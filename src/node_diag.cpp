@@ -16,15 +16,17 @@ constexpr uint32_t DIAG_GAP_MS = 60;            // Pause zwischen zwei Anfragen
 constexpr uint32_t DIAG_ROUTE_FIRST_MS = 3000;  // Routing: Wartezeit auf den ersten Eintrag
 constexpr uint32_t DIAG_ROUTE_QUIET_MS = 1500;  // Routing: fertig nach dieser Ruhezeit
 
+constexpr uint8_t TYPE_CHILDREN = 14;
 constexpr uint8_t TYPE_DEBUG = 28;
 constexpr uint8_t TYPE_SIGNAL_REQUEST = 29;
 constexpr uint8_t TYPE_SIGNAL_RESPONSE = 31;
 
-constexpr uint8_t DIAG_CODES = 8;
+constexpr uint8_t DIAG_CODES = 9;
 constexpr uint8_t ROUTES = 7;                   // Index des Codes "R"
+constexpr uint8_t CLEAR = 8;                    // Index des Codes "C" (I_CHILDREN)
 constexpr uint8_t FIRST_DEBUG = 4;
 constexpr int8_t NONE = -1;
-const char *const kCodes[DIAG_CODES] = {"R!", "U", "T", "P", "V", "M", "F", "R"};
+const char *const kCodes[DIAG_CODES] = {"R!", "U", "T", "P", "V", "M", "F", "R", "C"};
 
 enum : uint8_t { ST_NONE = 0, ST_OK = 1, ST_SEND_FAILED = 2, ST_TIMEOUT = 3 };
 
@@ -38,7 +40,7 @@ struct DiagSlot {
 	bool used;
 	uint8_t node;
 	uint32_t lastUse;
-	uint8_t queued;          // Bitmaske noch zu sendender Codes
+	uint16_t queued;         // Bitmaske noch zu sendender Codes
 	int8_t active;           // Code der laufenden Anfrage oder NONE
 	bool sent;               // laufende Anfrage ist gesendet, Antwort steht aus
 	uint8_t attempts;
@@ -50,6 +52,8 @@ struct DiagSlot {
 	char routesTime[9];
 	uint8_t routeCount;
 	uint8_t routes[DIAG_MAX_ROUTES][2];
+	uint8_t clearState;      // Routing-Tabelle leeren: Ergebnis wie routesState
+	char clearTime[9];
 };
 
 DiagSlot slots[DIAG_SLOTS];
@@ -61,6 +65,9 @@ portMUX_TYPE diagMux = portMUX_INITIALIZER_UNLOCKED;
 
 uint8_t typeOf(uint8_t code)
 {
+	if (code == CLEAR) {
+		return TYPE_CHILDREN;
+	}
 	return (code < FIRST_DEBUG) ? TYPE_SIGNAL_REQUEST : TYPE_DEBUG;
 }
 
@@ -81,6 +88,21 @@ void copyTime(char *dst, const char *src)
 {
 	strncpy(dst, src ? src : "", 8);
 	dst[8] = '\0';
+}
+
+// Nur innerhalb von diagMux. Ergebnis eines Codes eintragen (Zeit ggf. später).
+void setState(DiagSlot &s, uint8_t code, uint8_t state, const char *time)
+{
+	if (code == ROUTES) {
+		s.routesState = state;
+		copyTime(s.routesTime, time);
+	} else if (code == CLEAR) {
+		s.clearState = state;
+		copyTime(s.clearTime, time);
+	} else {
+		s.values[code].state = state;
+		copyTime(s.values[code].time, time);
+	}
 }
 
 bool isBusy(const DiagSlot &s)
@@ -138,20 +160,13 @@ void finishActive(DiagSlot &s, uint32_t now)
 // Nur innerhalb von diagMux. Node nicht erreichbar: laufende und alle wartenden Codes.
 void markUnreachable(DiagSlot &s, const char *time)
 {
-	uint8_t mask = s.queued;
+	uint16_t mask = s.queued;
 	if (s.active != NONE) {
-		mask |= static_cast<uint8_t>(1U << s.active);
+		mask |= static_cast<uint16_t>(1U << s.active);
 	}
 	for (uint8_t c = 0; c < DIAG_CODES; c++) {
-		if (!(mask & (1U << c))) {
-			continue;
-		}
-		if (c == ROUTES) {
-			s.routesState = ST_SEND_FAILED;
-			copyTime(s.routesTime, time);
-		} else {
-			s.values[c].state = ST_SEND_FAILED;
-			copyTime(s.values[c].time, time);
+		if (mask & (1U << c)) {
+			setState(s, c, ST_SEND_FAILED, time);
 		}
 	}
 	s.queued = 0;
@@ -159,30 +174,31 @@ void markUnreachable(DiagSlot &s, const char *time)
 
 } // namespace
 
-uint8_t nodeDiagCodeMask(uint8_t internalType, const char *code)
+uint16_t nodeDiagCodeMask(uint8_t internalType, const char *code)
 {
 	if (!code) {
 		return 0;
 	}
 	for (uint8_t c = 0; c < DIAG_CODES; c++) {
 		if (strcmp(kCodes[c], code) == 0 && typeOf(c) == internalType) {
-			return static_cast<uint8_t>(1U << c);
+			return static_cast<uint16_t>(1U << c);
 		}
 	}
 	return 0;
 }
 
-uint8_t nodeDiagGroupMask(const char *group)
+uint16_t nodeDiagGroupMask(const char *group)
 {
 	if (!group) return 0;
 	if (strcmp(group, "all") == 0) return DIAG_MASK_ALL;
 	if (strcmp(group, "signal") == 0) return DIAG_MASK_SIGNAL;
 	if (strcmp(group, "debug") == 0) return DIAG_MASK_DEBUG;
 	if (strcmp(group, "routes") == 0) return DIAG_MASK_ROUTES;
+	if (strcmp(group, "clear-routes") == 0) return DIAG_MASK_CLEAR;   // liest danach neu
 	return 0;
 }
 
-bool nodeDiagEnqueue(uint8_t nodeId, uint8_t mask)
+bool nodeDiagEnqueue(uint8_t nodeId, uint16_t mask)
 {
 	if (mask == 0) {
 		return false;
@@ -242,6 +258,25 @@ void nodeDiagRecordRoute(uint8_t nodeId, uint8_t destination, uint8_t via, const
 	portEXIT_CRITICAL(&diagMux);
 }
 
+void nodeDiagRecordClear(uint8_t nodeId, const char *timestamp)
+{
+	portENTER_CRITICAL(&diagMux);
+	if (activeSlot != NONE) {
+		DiagSlot &s = slots[activeSlot];
+		if (s.node == nodeId && s.active == CLEAR && s.sent) {
+			s.clearState = ST_OK;
+			copyTime(s.clearTime, timestamp);
+			// alte Einträge verwerfen und die (jetzt leere) Tabelle neu lesen
+			s.routeCount = 0;
+			s.routesState = ST_NONE;
+			s.routesTime[0] = '\0';
+			s.queued |= DIAG_MASK_ROUTES;
+			finishActive(s, millis());
+		}
+	}
+	portEXIT_CRITICAL(&diagMux);
+}
+
 void nodeDiagLoop()
 {
 	const uint32_t now = millis();
@@ -266,7 +301,7 @@ void nodeDiagLoop()
 				finishActive(s, now);
 			}
 		} else if (timeReached(now, s.sentMs + DIAG_RESPONSE_TIMEOUT_MS)) {
-			s.values[s.active].state = ST_TIMEOUT;
+			setState(s, static_cast<uint8_t>(s.active), ST_TIMEOUT, "");
 			timedOutSlot = activeSlot;
 			timedOutCode = static_cast<uint8_t>(s.active);
 			finishActive(s, now);
@@ -282,7 +317,7 @@ void nodeDiagLoop()
 			while (!(s.queued & (1U << c))) {
 				c++;
 			}
-			s.queued &= static_cast<uint8_t>(~(1U << c));
+			s.queued &= static_cast<uint16_t>(~(1U << c));
 			s.active = static_cast<int8_t>(c);
 			s.sent = false;
 			s.attempts = 0;
@@ -298,7 +333,12 @@ void nodeDiagLoop()
 		char time[9];
 		nowTime(time);   // nicht in der Sperre: Zeitfunktionen können blockieren
 		portENTER_CRITICAL(&diagMux);
-		copyTime(slots[timedOutSlot].values[timedOutCode].time, time);
+		DiagSlot &s = slots[timedOutSlot];
+		if (timedOutCode == CLEAR) {
+			copyTime(s.clearTime, time);
+		} else {
+			copyTime(s.values[timedOutCode].time, time);
+		}
 		portEXIT_CRITICAL(&diagMux);
 	}
 
@@ -367,9 +407,9 @@ void nodeDiagWriteJson(Print &out)
 			first = false;
 		}
 		out.print("},\"pending\":[");
-		uint8_t pending = s.queued;
+		uint16_t pending = s.queued;
 		if (s.active != NONE) {
-			pending |= static_cast<uint8_t>(1U << s.active);
+			pending |= static_cast<uint16_t>(1U << s.active);
 		}
 		first = true;
 		for (uint8_t c = 0; c < DIAG_CODES; c++) {
@@ -385,6 +425,9 @@ void nodeDiagWriteJson(Print &out)
 				out.printf("%s[%u,%u]", r ? "," : "", s.routes[r][0], s.routes[r][1]);
 			}
 			out.print("]}");
+		}
+		if (s.clearState != ST_NONE || (pending & DIAG_MASK_CLEAR)) {
+			out.printf(",\"clear\":{\"s\":%u,\"t\":\"%s\"}", s.clearState, s.clearTime);
 		}
 		out.print("}");
 	}
