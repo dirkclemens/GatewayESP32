@@ -104,6 +104,9 @@ Menü **Diagnose** in jeder Node-Karte:
 
 Die Ergebnisse erscheinen ohne Popup unten in der Node-Karte, mit Uhrzeit; solange noch
 abgefragt wird, steht dort „wird abgefragt“. Ein Tooltip auf jeder Zeile erklärt den Wert.
+Der Bereich **Diagnose** ist einklappbar (Klick auf die Kopfzeile) und standardmäßig
+eingeklappt; eingeklappt zeigt er nur die Uhrzeit der letzten Antwort. Eine neue Abfrage
+klappt ihn auf. Der Zustand je Node bleibt im Browser gespeichert (`localStorage`).
 
 | Zeile in der Karte | Anfrage | Bedeutung |
 |---|---|---|

@@ -283,7 +283,8 @@ UI-Struktur (5 Tabs):
   - Switches nur für `V_STATUS`/`V_LIGHT`
   - **keine** Switches für `V_LIGHT_LEVEL` (`S_LIGHT_LEVEL`)
   - Node-Context-Menü je Karte (Reboot/Presentation/Discover/Heartbeat, Bereich „Diagnose“)
-  - Diagnose-Ergebnisse unten in der Node-Karte; neu geladen bei eingehendem `I_DEBUG`/
+  - Diagnose-Ergebnisse unten in der Node-Karte, einklappbar (Standard eingeklappt, Zustand je
+    Node in `localStorage` unter `diagOpen`, eine neue Abfrage klappt auf); neu geladen bei eingehendem `I_DEBUG`/
     `I_SIGNAL_REPORT_RESPONSE` (SSE `messagesjson`) und jede Sekunde, solange `pending` nicht leer ist
   - zusätzliche Karte `#255 Gateway / Broadcast` für Kommandos an alle Nodes
   - Context-Menü mit Viewport-Best-Fit (Flip nach oben/seitlich, Clamping und Scroll bei wenig Platz)

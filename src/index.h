@@ -578,6 +578,21 @@ const char index_html[] PROGMEM = R"=====(
   ];
   var DIAG_STATE_TEXT = { 2: 'nicht erreichbar', 3: 'keine Antwort' };
 
+  // Aufgeklappte Diagnose-Bereiche je Node; bleibt im Browser gespeichert.
+  // Standard: eingeklappt. Eine neue Abfrage klappt den Bereich des Nodes auf.
+  var diagOpen = {};
+  try { diagOpen = JSON.parse(localStorage.getItem('diagOpen') || '{}') || {}; } catch (e) { diagOpen = {}; }
+
+  function setNodeDiagOpen(nid, open) {
+    if (open) diagOpen[String(nid)] = 1; else delete diagOpen[String(nid)];
+    try { localStorage.setItem('diagOpen', JSON.stringify(diagOpen)); } catch (e) {}
+  }
+
+  function toggleNodeDiag(nid) {
+    setNodeDiagOpen(nid, !diagOpen[String(nid)]);
+    if (currentTab === 'sensors') renderSensorPanel();
+  }
+
   function renderNodeDiagMenuItems(id) {
     var html = '<div class="node-menu-sep">Diagnose</div>';
     DIAG_GROUPS.forEach(function(g){
@@ -600,6 +615,7 @@ const char index_html[] PROGMEM = R"=====(
         throw new Error((res.data && res.data.error) ? res.data.error : 'failed');
       }
       appendLogLine('debug', '[DIAG] ' + group + ' -> Node ' + nodeId, 'info');
+      setNodeDiagOpen(nodeId, true);
       scheduleNodeDiagRefresh(300);   // Ergebnis erscheint in der Node-Karte, kein Popup
     }).catch(function(e){
       alert('Diagnose fehlgeschlagen: ' + e.message);
@@ -681,7 +697,18 @@ const char index_html[] PROGMEM = R"=====(
               '<span class="s-time">' + esc(t) + '</span></div>';
     }
     if (!rows) return '';
-    return '<div class="diag-head">Diagnose</div>' + rows;
+
+    // Kopfzeile zum Auf-/Zuklappen; eingeklappt mit Uhrzeit der letzten Antwort
+    var open = !!diagOpen[String(nid)];
+    var last = '';
+    Object.keys(values).forEach(function(c){ if (values[c].t > last) last = values[c].t; });
+    if (d.routes && d.routes.t > last) last = d.routes.t;
+    var summary = pending.length ? 'wird abgefragt' : last;
+    return '<div class="diag-head diag-toggle" onclick="toggleNodeDiag(' + parseInt(nid, 10) + ')" title="Diagnose ' +
+           (open ? 'einklappen' : 'aufklappen') + '">' +
+           '<span class="diag-caret">' + (open ? '▾' : '▸') + '</span>Diagnose' +
+           '<span class="diag-summary">' + esc(summary) + '</span></div>' +
+           (open ? rows : '');
   }
 
   var nodeDiagTimer = null;

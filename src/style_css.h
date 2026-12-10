@@ -209,6 +209,13 @@ main { padding-top: calc(var(--nav-h) + 10px); }
     border-top: 1px dashed #e2e8f0;
     color: var(--muted); font-size: 10px; text-transform: uppercase; letter-spacing: .04em;
 }
+.diag-toggle {
+    display: flex; align-items: center; gap: 6px;
+    cursor: pointer; user-select: none;
+}
+.diag-toggle:hover { color: var(--text); }
+.diag-caret { width: 10px; font-size: 11px; }
+.diag-summary { margin-left: auto; text-transform: none; letter-spacing: 0; font-size: 11px; }
 .diag-row .s-sid { min-width: 18px; }
 .diag-row .s-val { font-weight: 500; }
 .sensor-list { padding: 2px 0; }
