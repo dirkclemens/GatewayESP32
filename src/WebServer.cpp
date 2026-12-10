@@ -1401,25 +1401,14 @@ void setup_WebServer()
 	});
 
 	server.on("/bootlog.txt", [](AsyncWebServerRequest *request){
-		AsyncResponseStream *resp = request->beginResponseStream("text/plain");
-		dbgprintln(ico_info, "start reading from bootlog.txt");
-		boolean fsOk = gatewayFsBegin();
-		if (fsOk) 
-		{	
-			dbgprintln(ico_info, "filesystem is open, start reading file ...");
-			File file = GATEWAY_FS.open("/bootlog.txt", "r");
-			while (file.available()) {
-				resp->printf("%s\n", file.readStringUntil('\n').c_str());
-			}			
-			dbgprintln(ico_info, "closing file");
-			file.close();			
+		// Direkt aus der Datei senden (blockweise). Früher wurde die ganze Datei über
+		// AsyncResponseStream in den RAM gelesen; bei 23 KB schlug dort new[] fehl
+		// (bad_alloc im async_tcp-Task -> ESP_RST_PANIC, 10.12.2026).
+		if (!gatewayFsBegin() || !GATEWAY_FS.exists("/bootlog.txt")) {
+			request->send(404, "text/plain", "bootlog not available");
+			return;
 		}
-		else 
-		{
-			dbgprintln(ico_error, "error: reading from filesystem.");	
-		}
-		dbgprintln(ico_info, "reading from bootlog.txt - done.");
-		request->send(resp);
+		request->send(GATEWAY_FS, "/bootlog.txt", "text/plain");
 	});
 
 	server.on("/api/last-state", HTTP_GET, [](AsyncWebServerRequest *request) {
